@@ -7,7 +7,7 @@ import re
 import subprocess
 import uuid
 
-REMOTE = 'vyrex_nl_project'
+REMOTE = 'beget_spb'
 
 
 def ssh_python(program):

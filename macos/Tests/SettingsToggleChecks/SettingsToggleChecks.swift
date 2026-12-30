@@ -48,5 +48,38 @@ import SwiftUI
                      "switch size or trailing edge differs: \(bounds)")
         print("SettingsToggleChecks PASS: all three native switches share bounds \(bounds)")
         window.orderOut(nil)
+        checkSelection()
+    }
+
+    @MainActor private static func checkSelection() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 560),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let host = MultiSidebarHost(detail: NSView())
+        window.contentView = host
+        let rows = (0..<6).map { MultiNavigationItem(id: String($0), title: String($0), symbol: "folder") }
+        host.configure(appName: "multishift", items: rows, selected: "0")
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        let step = MultiDesign.rowHeight + MultiInterfaceMetrics.Space.xs
+        host.onSelect = { [weak host] id in
+            host?.focusSelectedRow()
+            host?.configure(appName: "multishift", items: rows, selected: id, animated: true)
+        }
+        host.reviewSelect(5)
+        precondition(host.selectedID == "5" && (window.firstResponder as? NSButton)?.tag == 5)
+        if !MultiMotion.reduced {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            guard let y = host.reviewSelectionY else { fatalError("missing sidebar highlight") }
+            precondition(y > 0 && y < step * 5, "selection jumped to its destination")
+            host.configure(appName: "multishift", items: rows, selected: "0", animated: true)
+            precondition(host.reviewSelectionY == y, "reversal jumped")
+        }
+        host.reduceMotionOverride = true
+        host.configure(appName: "multishift", items: rows, selected: "3", animated: true)
+        precondition(!host.isAnimating && host.reviewSelectionY == 3 * step)
+        host.reduceMotionOverride = false
+        precondition(host.reviewArrow(from: 3))
+        precondition(host.reviewSelectionY == 4 * step && !host.isAnimating)
+        print("SidebarChecks PASS: selection, interruption, reduced motion and keyboard")
     }
 }

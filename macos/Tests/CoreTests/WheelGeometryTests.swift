@@ -19,11 +19,13 @@ final class WheelGeometryTests: XCTestCase {
         }
     }
 
-    func testEntireVisibleCenterAndOutsideCancel() {
-        for radius: CGFloat in [0, 54, 61, 62, 63.9, 64, 184.1, 200] {
+    func testEntireVisibleCenterCancelsAndFlickPastOuterRadiusSelects() {
+        for radius: CGFloat in [0, 54, 61, 62, 63.9, 64] {
             XCTAssertNil(geometry.sector(at: geometry.point(angle: 0, radius: radius), count: 10))
         }
-        XCTAssertNotNil(geometry.sector(at: geometry.point(angle: 0, radius: 64.1), count: 10))
+        for radius: CGFloat in [64.1, 128, 184.1, 200, 360] {
+            XCTAssertNotNil(geometry.sector(at: geometry.point(angle: 0, radius: radius), count: 10))
+        }
         XCTAssertNil(geometry.sector(at: CGPoint(x: CGFloat.infinity, y: 0), count: 10))
         XCTAssertNil(geometry.sector(at: geometry.center, count: 0))
     }

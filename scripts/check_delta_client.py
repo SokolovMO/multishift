@@ -16,14 +16,19 @@ import threading
 import xml.etree.ElementTree as ET
 
 
-def check(previous: Path, release: Path, seed: Path, sparkle: Path, report: Path, public_feed: str | None = None) -> dict:
+def check(previous: Path, release: Path, seed: Path, sparkle: Path, report: Path, public_feed: str | None = None,
+          *, staged: bool = False) -> dict:
     from build_release import key_material, sign, NS
-    from publish_release import verify
+    from publish_release import URL, verify
+    if staged and public_feed:
+        raise ValueError('Staged check uses the exact local signed appcast')
     old = verify(previous, seed, sparkle)
     new = verify(release, seed, sparkle)
     matches = [d for d in new.get('deltas', []) if d['from_build'] == old['build']]
     if len(matches) != 1: raise ValueError('No unique delta for previous build')
     delta = matches[0]
+    if old['sha256'] != delta['base_archive_sha256']:
+        raise ValueError('Previous release does not match the delta base')
     with tempfile.TemporaryDirectory(prefix='multishift-sparkle-client-') as temp:
         temp = Path(temp)
         unpacked = temp / 'host'; unpacked.mkdir()
@@ -48,7 +53,6 @@ def check(previous: Path, release: Path, seed: Path, sparkle: Path, report: Path
         subprocess.run(['codesign', '--force', '--sign', '-', str(binary)], check=True)
         web = temp / 'web'; web.mkdir()
         # No full ZIP is served. The test must fail instead of succeeding via fallback.
-        shutil.copyfile(release / delta['archive'], web / delta['archive'])
         paths = []
         class Handler(http.server.SimpleHTTPRequestHandler):
             def do_GET(self):
@@ -57,12 +61,17 @@ def check(previous: Path, release: Path, seed: Path, sparkle: Path, report: Path
             def log_message(self, *args): pass
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Handler, directory=str(web)))
         address = f'http://127.0.0.1:{server.server_port}/'
-        feed = ET.parse(release / 'appcast.xml')
-        for node in feed.findall('.//enclosure'):
-            node.set('url', address + node.get('url').rsplit('/', 1)[-1])
-        feed.write(web / 'appcast.xml', encoding='utf-8', xml_declaration=True)
         _, key = key_material(seed.read_bytes())
-        sign(sparkle / 'bin/sign_update', key, web / 'appcast.xml')
+        if staged:
+            # Only the original feed is local. Every enclosure still points at production HTTPS.
+            shutil.copyfile(release / 'appcast.xml', web / 'appcast.xml')
+        elif not public_feed:
+            shutil.copyfile(release / delta['archive'], web / delta['archive'])
+            feed = ET.parse(release / 'appcast.xml')
+            for node in feed.findall('.//enclosure'):
+                node.set('url', address + node.get('url').rsplit('/', 1)[-1])
+            feed.write(web / 'appcast.xml', encoding='utf-8', xml_declaration=True)
+            sign(sparkle / 'bin/sign_update', key, web / 'appcast.xml')
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
         try:
             # CFPreferences/cache isolation; the real installed app and its files are never targets.
@@ -74,7 +83,9 @@ def check(previous: Path, release: Path, seed: Path, sparkle: Path, report: Path
             result = json.loads((temp / 'probe.json').read_text())
             if result['downloaded_bytes'] != delta['bytes'] or not result['selected_delta']:
                 raise ValueError('Sparkle did not exclusively download the delta')
-            if not public_feed and not any(p.split('?', 1)[0] == '/' + delta['archive'] for p in paths):
+            if staged and {p.split('?', 1)[0] for p in paths} != {'/appcast.xml'}:
+                raise ValueError('Expected only the signed candidate feed on loopback')
+            if not public_feed and not staged and not any(p.split('?', 1)[0] == '/' + delta['archive'] for p in paths):
                 raise ValueError('Server did not observe a delta request')
             if any(p.split('?', 1)[0].endswith('.zip') for p in paths):
                 raise ValueError('Client attempted full archive fallback')
@@ -97,6 +108,9 @@ def check(previous: Path, release: Path, seed: Path, sparkle: Path, report: Path
                           observed_requests=paths, scope='namespaced selector copy; patch applied to exact unmodified release',
                           feed_url=public_feed or address + 'appcast.xml',
                           selector_identity_isolated=True)
+            if staged:
+                result.update(staged_public_delta_url=URL + delta['archive'],
+                              candidate_feed_sha256=hashlib.sha256((web / 'appcast.xml').read_bytes()).hexdigest())
             report.parent.mkdir(parents=True, exist_ok=True)
             report.write_text(json.dumps(result, indent=2) + '\n')
             return result

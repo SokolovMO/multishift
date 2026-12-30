@@ -71,15 +71,18 @@ struct UpdateSettingsView: View {
     let russian: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(russian ? "обновления" : "updates").font(.system(size: 12, weight: .semibold))
             if updates.isConfigured {
-                MultiNativeCheckbox(title: russian ? "проверять автоматически" : "check automatically", isOn: $updates.automaticChecks)
+                SettingsToggleRow(
+                    title: russian ? "проверять обновления автоматически" : "check for updates automatically",
+                    detail: russian ? "установка — только после подтверждения" : "installation always requires confirmation",
+                    isOn: $updates.automaticChecks
+                )
+                Divider()
                 MultiNativeAction(title: russian ? "проверить обновления" : "check for updates", action: updates.checkNow)
-                Text(russian ? "установка — после подтверждения" : "installation requires confirmation")
-                    .font(.caption).foregroundStyle(.secondary)
             } else {
+                Text(russian ? "обновления" : "updates").font(.system(size: 12, weight: .semibold))
                 Text(russian ? "обновления недоступны в этой локальной сборке" : "updates are unavailable in this local build")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.system(size: 11)).foregroundStyle(Mono.secondary)
             }
         }
     }

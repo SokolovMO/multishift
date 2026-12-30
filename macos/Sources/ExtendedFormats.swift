@@ -53,23 +53,30 @@ struct OperationFeedbackStrip: View {
     var body: some View {
         HStack(spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
-                if operation.status == .running { ProgressView().controlSize(.small) }
-                else { Image(systemName: operation.failureCount > 0 ? "exclamationmark.triangle" : "checkmark.circle") }
+                if operation.status == .running { ProgressView().controlSize(.small).padding(.top, 2) }
+                else { Image(systemName: operation.status.symbol).font(.system(size: 14)).foregroundStyle(Mono.ink).padding(.top, 1) }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(operation.actionTitle + " · " + operation.title).font(.headline)
-                    Text(operation.detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text(operation.actionTitle.lowercased() + " · " + operation.title.lowercased())
+                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(Mono.ink)
+                    Text(operation.detail).font(.system(size: 11)).foregroundStyle(Mono.secondary).textSelection(.enabled)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
-            if let path = operation.outputPaths.first {
-                Button(model.language == "ru" ? "Открыть" : "Open") { model.openOutput(at: path) }
+            if operation.status == .running {
+                Button(model.text("Stop")) { model.cancelOperation(id: operation.id) }
+                    .buttonStyle(MonoButtonStyle())
+            } else if let path = operation.outputPaths.first {
+                Button(model.text("Open")) { model.openOutput(at: path) }
+                    .buttonStyle(MonoButtonStyle())
             }
             if operation.status != .running, let dismiss {
-                Button(action: dismiss) { Image(systemName: "xmark") }
+                Button(action: dismiss) { Image(systemName: "xmark").font(.system(size: 11, weight: .medium)).foregroundStyle(Mono.secondary) }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(model.language == "ru" ? "Скрыть результат" : "Dismiss result")
-                    .help(model.language == "ru" ? "Результат останется в истории операций" : "The result stays in recent operations")
+                    .accessibilityLabel(model.language == "ru" ? "скрыть результат" : "dismiss result")
+                    .help(model.language == "ru" ? "результат останется в истории операций" : "the result stays in recent operations")
             }
-        }.padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .padding(14)
+        .monoSurface(radius: MultiInterfaceMetrics.Radius.lg)
     }
 }
 
@@ -87,22 +94,41 @@ struct CombinationOrderView: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(model.language == "ru" ? "Выберите порядок файлов" : "Choose file order").font(.title2)
-            Text(model.language == "ru" ? "Перетаскивайте строки или используйте кнопки. Порядок определяет страницы итогового документа или последовательность клипов." : "Drag rows or use the buttons. This order determines document pages or clip sequence.")
-                .foregroundStyle(.secondary)
-            List(selection: $selected) {
-                ForEach(files, id: \.self) { url in
-                    HStack { Image(systemName: "line.3.horizontal"); Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle) }.tag(url)
-                }.onMove { offsets, destination in files.move(fromOffsets: offsets, toOffset: destination) }
-            }.listStyle(.bordered)
-            HStack {
-                Button(model.language == "ru" ? "Выше" : "Move up") { move(-1) }.disabled(!canMove(-1))
-                Button(model.language == "ru" ? "Ниже" : "Move down") { move(1) }.disabled(!canMove(1))
-                Spacer()
-                Button(model.text("Cancel"), action: cancel).keyboardShortcut(.cancelAction)
-                Button(model.language == "ru" ? "Объединить" : "Combine") { confirm(files) }.keyboardShortcut(.defaultAction)
+            HStack(spacing: 12) {
+                AppMark(size: 36)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.language == "ru" ? "выберите порядок файлов" : "choose file order")
+                        .font(.system(size: 20, weight: .semibold)).tracking(-0.4).foregroundStyle(Mono.ink)
+                    Text(model.language == "ru"
+                         ? "перетаскивайте строки или используйте кнопки. порядок определяет страницы документа или последовательность клипов."
+                         : "drag rows or use the buttons. this order determines document pages or clip sequence.")
+                        .font(.system(size: 11)).foregroundStyle(Mono.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
-        }.padding(24).frame(minWidth: 500, minHeight: 380)
+            List(selection: $selected) {
+                ForEach(Array(files.enumerated()), id: \.element) { index, url in
+                    HStack(spacing: 10) {
+                        Image(systemName: "line.3.horizontal").foregroundStyle(Mono.secondary)
+                        Text("\(index + 1)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Mono.secondary).frame(width: 22, alignment: .trailing)
+                        Text(url.lastPathComponent).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                    }.tag(url)
+                }.onMove { offsets, destination in files.move(fromOffsets: offsets, toOffset: destination) }
+            }
+            .listStyle(.inset)
+            .clipShape(RoundedRectangle(cornerRadius: MultiInterfaceMetrics.Radius.md, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: MultiInterfaceMetrics.Radius.md, style: .continuous).strokeBorder(Mono.line, lineWidth: 1))
+            HStack(spacing: 8) {
+                Button(model.language == "ru" ? "выше" : "move up") { move(-1) }.buttonStyle(MonoButtonStyle()).disabled(!canMove(-1))
+                Button(model.language == "ru" ? "ниже" : "move down") { move(1) }.buttonStyle(MonoButtonStyle()).disabled(!canMove(1))
+                Spacer()
+                Button(model.text("Cancel"), action: cancel).buttonStyle(MonoButtonStyle()).keyboardShortcut(.cancelAction)
+                Button(model.language == "ru" ? "объединить" : "combine") { confirm(files) }
+                    .buttonStyle(MonoButtonStyle(primary: true)).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 520, minHeight: 400)
+        .background(Mono.canvas).foregroundStyle(Mono.ink).tint(Color(nsColor: MultiDesign.accent))
     }
     private func canMove(_ delta: Int) -> Bool {
         guard let selected, let index = files.firstIndex(of: selected) else { return false }
@@ -117,6 +143,7 @@ struct CombinationOrderView: View {
 extension AppModel {
     /// Both preview and tool requests use the same private staging and worker as Save Copy.
     func inspectCopy(_ url: URL, request: [String: Any], completion: @escaping ([String: Any]?, String?) -> Void) {
+        let lang = self.language
         DispatchQueue.global(qos: .userInitiated).async {
             let coordinator = FileJobCoordinator()
             do {
@@ -124,6 +151,7 @@ extension AppModel {
                 defer { coordinator.remove(job) }
                 var payload = request
                 payload["path"] = job.inputs[0].stagedURL.path
+                if payload["language"] == nil { payload["language"] = lang }
                 let response = try EngineClient().execute(executable: self.helperURL, request: payload)
                 guard response["ok"] as? Bool == true else {
                     let detail = response["error"] as? String ?? self.text("Couldn't load preview")

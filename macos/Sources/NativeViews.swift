@@ -20,7 +20,7 @@ struct WelcomeView: View {
                 Text(model.text("Welcome to MultiShift"))
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(graphite)
-                Text(model.text("Move files through a faster workflow."))
+                Text(model.language == "ru" ? "меняйте формат и редактируйте копии прямо в Finder" : "convert files and edit copies right in Finder")
                     .font(.system(size: 12))
                     .foregroundStyle(secondaryInk)
             }
@@ -49,8 +49,8 @@ struct WelcomeView: View {
                     number: "3",
                     title: model.language == "ru" ? "выберите действие" : "choose an action",
                     detail: model.language == "ru"
-                        ? "копия появится рядом, оригинал останется на месте."
-                        : "a copy appears beside the original, which stays in place.",
+                        ? "результат сохранится в новой копии. исходный файл останется на месте."
+                        : "the result is saved as a copy. the original stays in place.",
                     symbol: "circle.grid.2x2",
                     iconOpacity: demoStage >= 3 ? 1 : 0.35,
                     reduceMotion: reduceMotion
@@ -96,12 +96,16 @@ struct WelcomeView: View {
 struct SettingsView: View {
     @ObservedObject var model: AppModel
     @State private var section = SettingsSection.general
+    @State private var askBeforeDeleting = MultiDeletionConfirmation.isEnabled(AppModel.defaults)
     @AppStorage("ecosystem.sidebarCollapsed", store: AppModel.defaults) private var sidebarCollapsed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @FocusState private var sidebarFocused: Bool
+    @State private var direction: CGFloat = 1
+    @State private var animateSection = false
+    @State private var historyQuery = ""
+    @FocusState private var historySearchFocused: Bool
 
     private enum SettingsSection: String, CaseIterable, Identifiable {
-        case general = "General", files = "Files", appearance = "Appearance", notifications = "Notifications", about = "About"
+        case general = "General", files = "Files", appearance = "Appearance", notifications = "Notifications", history = "History", about = "About"
         var id: String { rawValue }
         var symbol: String {
             switch self {
@@ -109,38 +113,51 @@ struct SettingsView: View {
             case .files: return "doc.on.doc"
             case .appearance: return "circle.lefthalf.filled"
             case .notifications: return "bell"
+            case .history: return "clock.arrow.circlepath"
             case .about: return "info.circle"
             }
         }
     }
 
     var body: some View {
-        MultiSidebarContainer(appName: "multishift",
+        ShiftSettingsSidebar(
             items: SettingsSection.allCases.map { MultiNavigationItem(id: $0.rawValue, title: model.text($0.rawValue), symbol: $0.symbol) },
-            selected: section.rawValue, collapsed: sidebarCollapsed,
-            onSelect: { if let next = SettingsSection(rawValue: $0) { section = next } }) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: MultiInterfaceMetrics.cardSpacing) {
-                    if let latest = model.recent.first,
-                       latest.status == .running || (model.showResultBanner && model.dismissedResultID != latest.id.uuidString) {
-                        OperationFeedbackStrip(model: model, operation: latest, dismiss: {
-                            model.dismissedResultID = latest.id.uuidString
-                        })
-                    }
-                    switch section {
-                    case .general: general
-                    case .files: files
-                    case .appearance: appearance
-                    case .notifications: notifications
-                    case .about: about
-                    }
+            selected: section.rawValue, collapsed: sidebarCollapsed, animate: animateSection && !reduceMotion,
+            onSelect: { if let next = SettingsSection(rawValue: $0) { navigate(to: next) } }) {
+            VStack(alignment: .leading, spacing: MultiInterfaceMetrics.cardSpacing) {
+                PaneHeading(model: model, title: model.text(section.rawValue), subtitle: sectionSubtitle)
+                    .padding(.horizontal, MultiInterfaceMetrics.pageInset)
+                    .padding(.top, MultiInterfaceMetrics.pageInset)
+                if let latest = model.recent.first,
+                   latest.status == .running || (section != .history && model.showResultBanner && model.dismissedResultID != latest.id.uuidString) {
+                    OperationFeedbackStrip(model: model, operation: latest, dismiss: {
+                        model.dismissedResultID = latest.id.uuidString
+                    })
+                    .padding(.horizontal, MultiInterfaceMetrics.pageInset)
                 }
-                .id(section)
-                .transition(.opacity)
-                .animation(MultiMotion.navigation, value: section)
-                .frame(maxWidth: MultiInterfaceMetrics.settingsMaximum, alignment: .leading)
-                .padding(MultiInterfaceMetrics.pageInset)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+                // A fresh scroll position per page, with the heading and active task kept in place.
+                ZStack(alignment: .topLeading) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: MultiInterfaceMetrics.cardSpacing) {
+                            switch section {
+                            case .general: general
+                            case .files: files
+                            case .appearance: appearance
+                            case .notifications: notifications
+                            case .history: history
+                            case .about: about
+                            }
+                        }
+                        .frame(maxWidth: MultiInterfaceMetrics.settingsMaximum, alignment: .leading)
+                        .padding(.horizontal, MultiInterfaceMetrics.pageInset)
+                        .padding(.bottom, MultiInterfaceMetrics.pageInset)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .overlayScrollbars()
+                    }
+                    .id(section)
+                    .transition(ShiftMotion.pageTransition(direction: direction, reduced: reduceMotion || !animateSection))
+                }
+                .animation(reduceMotion || !animateSection ? nil : ShiftMotion.page, value: section)
             }
             .background(Mono.canvas)
             .coordinateSpace(name: "multi-settings")
@@ -150,6 +167,14 @@ struct SettingsView: View {
         }
         .tint(Color(nsColor: MultiDesign.accent))
         .onReceive(NotificationCenter.default.publisher(for: .multiSidebarToggle)) { _ in sidebarCollapsed.toggle() }
+        .onReceive(NotificationCenter.default.publisher(for: .multiFindOperation)) { _ in
+            navigate(to: .history)
+            if !model.recent.isEmpty { historySearchFocused = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .multiOpenHistory)) { _ in navigate(to: .history) }
+        .onReceive(NotificationCenter.default.publisher(for: MultiDeletionConfirmation.changed)) { _ in
+            askBeforeDeleting = MultiDeletionConfirmation.isEnabled(AppModel.defaults)
+        }
         .onChange(of: model.language) { model.saveSettings() }
         .onChange(of: model.appearance) { model.saveSettings() }
         .onChange(of: model.trigger) { model.saveSettings() }
@@ -167,37 +192,51 @@ struct SettingsView: View {
         #endif
     }
     private func copy(_ ru: String, _ en: String) -> String { model.language == "ru" ? ru : en }
-    private func moveSidebar(_ delta: Int) {
-        let all = SettingsSection.allCases
-        guard let index = all.firstIndex(of: section) else { return }
-        section = all[max(0, min(all.count - 1, index + delta))]
+    private func navigate(to next: SettingsSection) {
+        let sections = SettingsSection.allCases
+        guard next != section, let from = sections.firstIndex(of: section), let to = sections.firstIndex(of: next) else { return }
+        animateSection = !reduceMotion && !MultiMotion.keyboard
+        direction = to > from ? 1 : -1
+        if section == .history { historyQuery = "" }
+        section = next
     }
+
+    private var sectionSubtitle: String {
+        switch section {
+        case .general: return copy("запуск и управление из Finder", "startup and Finder controls")
+        case .files: return copy("папка для копий и качество изображений", "output folder and image quality")
+        case .appearance: return copy("тема и язык приложения", "app theme and language")
+        case .notifications: return copy("баннеры macOS и результаты в окне", "macOS banners and in-app results")
+        case .history: return copy("последние операции на этом Mac", "recent operations on this Mac")
+        case .about: return copy("версия и обновления MultiShift", "MultiShift version and updates")
+        }
+    }
+
     private var general: some View {
         Group {
-            PaneHeading(title: model.text("General"), subtitle: copy("короткий путь от файла к результату", "a shorter path from file to result"))
             SettingsGroup {
                 SettingsToggleRow(title: copy("включить multishift", "enable multishift"),
-                    detail: copy("действия с файлами прямо из finder", "file actions straight from finder"),
+                    detail: copy("перетащите файл на значок в строке меню", "drop a file on the menu bar icon"),
                     isOn: Binding(get: { model.enabled }, set: { model.delegate?.updateEnabled($0) }))
                 Divider()
-                SettingsRow(model.text("Open MultiShift at login"), icon: "power") {
-                    Toggle("", isOn: $model.loginEnabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                        .accessibilityLabel(model.text("Open MultiShift at login"))
-                }
+                SettingsToggleRow(title: model.text("Open MultiShift at login"),
+                    detail: copy("значок появится в строке меню при входе в macOS", "show the menu bar icon when you sign in"),
+                    isOn: $model.loginEnabled)
             }
             SettingsGroup {
-                VStack(alignment: .leading, spacing: 12) {
-                    Label(model.text("Open the menu with"), systemImage: "keyboard").font(.system(size: 12, weight: .medium))
-                    HStack(spacing: 8) {
-                        Keycap(text: model.trigger == "ctrl" ? "⌃" : model.trigger == "alt" ? "⌥" : "⇧", active: true)
-                        MultiNativePopUp(title: model.text("Open the menu with"), selection: $model.trigger,
-                            options: [.init("shift", "shift"), .init("control", "ctrl"), .init("option", "alt")])
-                            .frame(width: 150, height: 28)
-                        Spacer()
-                    }
-                    Text(copy("перетащите файл и удерживайте выбранную клавишу. нажмите её ещё раз, чтобы перейти к инструментам.", "drag a file and hold the selected key. press it again to switch to tools."))
-                        .font(.system(size: 11)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    Label(model.text("Open the menu with"), systemImage: "keyboard")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer(minLength: 4)
+                    Keycap(text: model.trigger == "ctrl" ? "⌃" : model.trigger == "alt" ? "⌥" : "⇧", active: true)
+                        .accessibilityHidden(true)
+                    MultiNativePopUp(title: model.text("Open the menu with"), selection: $model.trigger,
+                        options: [.init("Shift", "shift"), .init("Control", "ctrl"), .init("Option", "alt")])
+                        .frame(width: 108, height: 28)
                 }
+                Text(copy("при перетаскивании файла удерживайте клавишу, чтобы открыть круговое меню. нажмите её ещё раз для выбора инструментов.",
+                          "hold the key while dragging a file to open the radial menu. press it again to switch to tools."))
+                    .font(.system(size: 12)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
             }
             deletionConfirmationCard
             reassurance
@@ -205,21 +244,20 @@ struct SettingsView: View {
     }
     private var files: some View {
         Group {
-            PaneHeading(title: model.text("Files"), subtitle: copy("сохранение и качество готовых копий", "output location and copy quality"), symbol: "doc.on.doc")
             SettingsGroup {
                 VStack(alignment: .leading, spacing: 10) {
-                    Label(model.text("Save results"), systemImage: "folder").font(.system(size: 12, weight: .medium))
+                    Label(model.text("Save results"), systemImage: "folder").font(.system(size: 13, weight: .semibold))
                     MultiNativePopUp(title: model.text("Save results"), selection: $model.output, options: [
                         .init(model.text("Next to the original"), "next"),
                         .init(model.text("In a MultiShift folder"), "folder"),
                         .init(copy("выбранная папка", "chosen folder"), "custom")])
                         .frame(height: 28)
                     Text(model.output == "folder"
-                        ? copy("папка MultiShift создаётся рядом с каждым исходным файлом: <папка исходного файла>/MultiShift. это не единая папка на маке.", "a MultiShift subfolder is created next to each original: <original folder>/MultiShift. there is no single global folder.")
+                        ? copy("для каждой исходной папки MultiShift создаёт свою подпапку с копиями.", "each source folder gets its own MultiShift subfolder for copies.")
                         : model.output == "next"
                             ? copy("готовые копии сохраняются в той же папке, где находится исходный файл.", "completed copies are saved in the same folder as each original.")
                             : copy("все готовые копии сохраняются в выбранной папке.", "all completed copies are saved in the chosen folder."))
-                        .font(.system(size: 11)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
+                        .font(.system(size: 12)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
                     if model.output == "custom" {
                         Text(model.customOutputPath.isEmpty ? copy("папка ещё не выбрана", "no folder selected") : model.customOutputPath)
                             .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
@@ -244,9 +282,9 @@ struct SettingsView: View {
                 }
                 Divider()
                 SettingsRow(model.text("PDF image resolution"), icon: "doc.richtext") {
-                    Picker("", selection: $model.pdfDPI) {
-                        Text("150 dpi").tag(150); Text("200 dpi").tag(200); Text("300 dpi").tag(300)
-                    }.labelsHidden().frame(width: 120).accessibilityLabel(model.text("PDF image resolution"))
+                    MultiNativePopUp(title: model.text("PDF image resolution"), selection: $model.pdfDPI,
+                        options: [.init("150 dpi", 150), .init("200 dpi", 200), .init("300 dpi", 300)])
+                        .frame(width: 120, height: 28)
                 }
             }
             reassurance
@@ -254,7 +292,6 @@ struct SettingsView: View {
     }
     private var appearance: some View {
         Group {
-            PaneHeading(title: model.text("Appearance"), subtitle: copy("свет, графит и ничего лишнего", "light, graphite and nothing extra"), symbol: "circle.lefthalf.filled")
             SettingsGroup {
                 HStack(spacing: 10) {
                     themeOption("system", title: model.text("System"), symbol: "circle.lefthalf.filled")
@@ -269,9 +306,9 @@ struct SettingsView: View {
                 }
             }
             Text(copy("новый язык окна обновления применяется после перезапуска приложения.", "restart the app to apply the new language to update dialogs."))
-                .font(.system(size: 11)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
-            Text(copy("анимации и прозрачность следуют настройкам универсального доступа macos.", "motion and transparency follow macos accessibility settings."))
-                .font(.system(size: 11)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
+                .font(.system(size: 12)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
+            Text(copy("анимации и прозрачность зависят от настроек универсального доступа macOS.", "motion and transparency follow macos accessibility settings."))
+                .font(.system(size: 12)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
         }
     }
     private func themeOption(_ value: String, title: String, symbol: String) -> some View {
@@ -280,7 +317,6 @@ struct SettingsView: View {
     }
     private var notifications: some View {
         Group {
-            PaneHeading(title: model.text("Notifications"), subtitle: copy("по завершении каждой фоновой операции", "after every background operation"), symbol: "bell")
             SettingsGroup {
                 SettingsToggleRow(title: copy("показывать уведомления", "show notifications"),
                     detail: copy("системные баннеры о завершении фоновых операций", "system banners when background operations finish"),
@@ -302,26 +338,25 @@ struct SettingsView: View {
                     isOn: $model.showResultBanner)
             }
             Text(model.text("macOS may hide banners during Focus or screen sharing. Operation results remain available in MultiShift."))
-                .font(.system(size: 11)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
+                .font(.system(size: 12)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
         }
     }
     private var about: some View {
         Group {
-            PaneHeading(title: model.text("About"), subtitle: copy("маленькая утилита для повседневных файлов", "a small utility for everyday files"), symbol: "info.circle")
             SettingsGroup {
                 HStack(spacing: 12) {
                     AppMark(size: 40)
                     VStack(alignment: .leading, spacing: 5) {
                         Text("multishift").font(.system(size: 17, weight: .semibold)).tracking(-0.3)
                         Text("\(model.text("Version")) \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
-                            .font(.system(size: 11)).foregroundStyle(secondaryInk)
+                            .font(.system(size: 12)).foregroundStyle(secondaryInk)
                     }
                     Spacer()
                 }.padding(.vertical, 2)
                 Divider()
                 MultiDisclosure(title: copy("техническая информация", "technical information")) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(copy("обработка файлов выполняется локально. исходные файлы сохраняются; результаты создаются как копии.", "files are processed locally. originals are preserved and results are created as copies."))
+                        Text(copy("MultiShift обрабатывает файлы на этом Mac и сохраняет результат в новой копии.", "files are processed locally. originals are preserved and results are created as copies."))
                         Text(copy("движок: ", "engine: ") + (Bundle.main.infoDictionary?["MultiShiftEngineVersion"] as? String ?? "—"))
                         Text(copy("система: macOS ", "system: macOS ") + ProcessInfo.processInfo.operatingSystemVersionString)
                         Text(copy("архитектура: ", "architecture: ") + Self.architecture)
@@ -330,32 +365,137 @@ struct SettingsView: View {
                         Text(copy("сборка: ", "build: ") + (Bundle.main.infoDictionary?["MultiShiftBuildID"] as? String ?? "—"))
                             .font(.system(size: 10, design: .monospaced))
                         Text(copy("обновления: Sparkle · установка после подтверждения", "updates: Sparkle · installation requires confirmation"))
-                    }.font(.system(size: 11)).textSelection(.enabled)
+                    }.font(.system(size: 12)).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
-                }.font(.system(size: 11)).foregroundStyle(secondaryInk)
+                }.font(.system(size: 12)).foregroundStyle(secondaryInk)
             }
             SettingsGroup { UpdateSettingsView(russian: model.language == "ru") }
             reassurance
         }
     }
+    private var history: some View {
+        let results = model.recent.filter { $0.matchesSearch(historyQuery) }
+        return Group {
+            if model.recent.isEmpty {
+                SettingsGroup {
+                    VStack(spacing: 10) {
+                        Image(systemName: "clock.arrow.circlepath").font(.system(size: 28))
+                            .foregroundStyle(secondaryInk).accessibilityHidden(true)
+                        Text(model.text("No recent operations")).font(.system(size: 15, weight: .semibold))
+                        Text(copy("выберите файл, чтобы преобразовать его или отредактировать копию.",
+                                  "choose a file to convert it or edit a copy."))
+                            .font(.system(size: 12)).foregroundStyle(secondaryInk)
+                            .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                        Button(model.text("Open files…")) { model.delegate?.openFiles() }
+                            .buttonStyle(MonoButtonStyle(primary: true)).padding(.top, 4)
+                    }
+                    .padding(.vertical, 16).frame(maxWidth: .infinity)
+                }
+            } else {
+                ShiftSearchField(title: copy("имя файла, действие или статус", "file name, action or status"),
+                                 clearTitle: copy("очистить поиск", "clear search"),
+                                 query: $historyQuery, focused: $historySearchFocused)
+                if results.isEmpty {
+                    Text(copy("совпадений нет. измените запрос или очистите поиск.", "no matches. change or clear your search."))
+                        .font(.body).foregroundStyle(secondaryInk)
+                } else { historyRecords(results) }
+                if historyQuery.isEmpty { historyFooter }
+            }
+        }
+    }
+
+    private func historyRecords(_ results: [RecentOperation]) -> some View {
+        SettingsGroup {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(results.enumerated()), id: \.element.id) { index, record in
+                    if index > 0 { Divider() }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top, spacing: 10) {
+                            if record.status == .running {
+                                ProgressView().controlSize(.small).padding(.top, 2)
+                            } else {
+                                Image(systemName: record.status.symbol).font(.system(size: 14)).foregroundStyle(graphite).padding(.top, 1)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text("\(record.actionTitle.lowercased()) · \(record.title.lowercased())")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Spacer(minLength: 8)
+                                    Text(record.date.formatted(date: .omitted, time: .shortened))
+                                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(secondaryInk)
+                                }
+                                if let firstInput = record.inputNames.first {
+                                    let suffix = record.inputNames.count > 1 ? " (+\(record.inputNames.count - 1))" : ""
+                                    Text(firstInput + suffix).help(record.inputNames.joined(separator: "\n"))
+                                        .font(.system(size: 12)).foregroundStyle(graphite)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                if !record.detail.isEmpty {
+                                    Text(record.detail).help(record.detail)
+                                        .font(.system(size: 12)).foregroundStyle(secondaryInk)
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            if record.status == .running {
+                                Button(model.text("Stop")) { model.cancelOperation(id: record.id) }
+                                    .buttonStyle(MonoButtonStyle())
+                            } else {
+                                if let firstOut = record.outputPaths.first {
+                                    Button(model.text("Open")) { model.openOutput(at: firstOut) }
+                                        .buttonStyle(MonoButtonStyle())
+                                    Button(model.text("Show in Finder")) { model.showPathsInFinder(record.outputPaths) }
+                                        .buttonStyle(MonoButtonStyle())
+                                }
+                                if record.canUndo {
+                                    Button(model.text("Undo")) { model.undoOperation(id: record.id) }
+                                        .buttonStyle(MonoButtonStyle())
+                                }
+                                Spacer(minLength: 0)
+                                Button(copy("подробности", "details")) {
+                                    model.delegate?.openOperationDetails(id: record.id)
+                                }.buttonStyle(MonoButtonStyle())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var historyFooter: some View {
+        HStack {
+            Text(model.text("Operation history is stored on this Mac."))
+                .font(.system(size: 12)).foregroundStyle(secondaryInk)
+            Spacer()
+            if model.recent.contains(where: \.canDeleteFromHistory) {
+                MultiNativeAction(title: model.text("Clear history")) {
+                    model.delegate?.clearHistoryWithConfirmation()
+                }
+            }
+        }
+    }
     private var deletionConfirmationCard: some View {
             SettingsGroup {
-                Text(copy("подтверждение удаления", "deletion confirmation"))
-                    .font(.system(size: 12, weight: .semibold))
-                VStack(alignment: .leading, spacing: 6) {
-                    MultiDeletionPreference(defaults: AppModel.defaults, russian: model.language == "ru")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(copy("для записей истории операций. без галочки запись удаляется сразу. сами файлы сохраняются.",
-                              "applies to operation history. when unchecked, entries are deleted immediately. the files are preserved."))
-                        .font(.system(size: 11)).foregroundStyle(secondaryInk)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                SettingsToggleRow(
+                    title: copy("подтверждать удаление из истории", "confirm removal from history"),
+                    detail: copy("удаляется только запись. файлы остаются на месте.",
+                                 "only the history entry is removed. files stay in place."),
+                    isOn: Binding(
+                        get: { askBeforeDeleting },
+                        set: { value in
+                            askBeforeDeleting = value
+                            MultiDeletionConfirmation.setEnabled(value, defaults: AppModel.defaults)
+                        }
+                    )
+                )
             }
     }
 
     private var reassurance: some View {
         Label(model.text("All operations make a copy. Originals are preserved."), systemImage: "checkmark.shield")
-            .font(.system(size: 11)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
+            .font(.system(size: 12)).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -384,8 +524,8 @@ struct SettingsToggleRow: View {
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.system(size: 12, weight: .medium))
-                Text(detail).font(.system(size: 11)).foregroundStyle(secondaryInk)
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(detail).font(.system(size: 12)).foregroundStyle(secondaryInk)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
@@ -475,17 +615,34 @@ struct WheelView: View {
                 .accessibilityLabel("\(item.title). \(item.hint)")
                 .accessibilityAddTraits(wheel.selectedIndex == index ? .isSelected : [])
             }
-            VStack(spacing: 6) {
+            VStack(spacing: 4) {
                 Text(wheel.mode == "tools" ? model.text("Tools") : model.text("Formats"))
                     .font(.system(size: 9, weight: .medium)).foregroundStyle(secondaryInk)
-                Image(systemName: "xmark").font(.system(size: 16, weight: .medium))
-                Text(model.language == "ru" ? "отменить" : "cancel").font(.system(size: 12, weight: .medium))
-                Text("esc").font(.system(size: 10)).foregroundStyle(secondaryInk)
                 if let selected {
-                    Text(selected.title).font(.system(size: 10, weight: .medium))
-                        .lineLimit(2).multilineTextAlignment(.center).foregroundStyle(secondaryInk)
+                    Image(systemName: selected.symbol).font(.system(size: 16, weight: .medium))
+                    Text(selected.title.lowercased()).font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                    if !selected.hint.isEmpty {
+                        Text(selected.hint.lowercased()).font(.system(size: 9.5))
+                            .lineLimit(2).multilineTextAlignment(.center).foregroundStyle(secondaryInk)
+                    }
+                } else {
+                    Image(systemName: "xmark").font(.system(size: 14, weight: .medium))
+                    Text(model.language == "ru" ? "отменить" : "cancel").font(.system(size: 11, weight: .medium))
+                    if wheel.hasTools {
+                        Text("\(wheel.triggerLabel) \(wheel.mode == "tools" ? model.text("Formats") : model.text("Tools"))")
+                            .font(.system(size: 9.5)).foregroundStyle(secondaryInk).lineLimit(1)
+                    } else {
+                        Text("esc").font(.system(size: 9.5)).foregroundStyle(secondaryInk)
+                    }
+                }
+                if wheel.fileCount > 1 {
+                    Text(model.language == "ru" ? "\(wheel.fileCount) ф." : "\(wheel.fileCount) files")
+                        .font(.system(size: 9, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(secondaryInk)
                 }
             }
+            .padding(.horizontal, 10)
             .foregroundStyle(circleInk)
             .frame(width: geometry.cancelRadius * 2, height: geometry.cancelRadius * 2)
             .background(Color(nsColor: MultiDesign.canvas), in: Circle())
@@ -529,69 +686,152 @@ struct ActionChooserView: View {
     @ObservedObject var model: AppModel
     let files: [URL]
     let close: () -> Void
+    @Namespace private var highlight
+    @State private var animateMode = false
     @State private var mode = "convert"
+    @State private var query = ""
     @State private var selection = 0
     @FocusState private var chooserFocused: Bool
+    @FocusState private var searchFocused: Bool
 
-    private var items: [ActionItem] { model.actions(for: files, mode: mode == "convert" ? nil : "tools") }
+    private var formatItems: [ActionItem] { model.actions(for: files, mode: nil) }
+    private var toolItems: [ActionItem] { model.actions(for: files, mode: "tools") }
+    private var hasTools: Bool { !toolItems.isEmpty }
+    private var baseItems: [ActionItem] { mode == "tools" && hasTools ? toolItems : formatItems }
+    private var items: [ActionItem] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return baseItems }
+        return baseItems.filter {
+            $0.title.lowercased().contains(needle) || $0.shortTitle.lowercased().contains(needle) || $0.hint.lowercased().contains(needle)
+        }
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var russian: Bool { model.language == "ru" }
+
+    private func actionRow(_ item: ActionItem, at index: Int) -> some View {
+        let selected = index == selection
+        return Button {
+            withAnimation(reduceMotion || MultiMotion.keyboard ? nil : ShiftMotion.selection) {
+                selection = index
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: item.symbol).font(.system(size: 16, weight: .medium))
+                    .frame(width: 32, height: 32)
+                    .foregroundStyle(selected ? Mono.card : graphite)
+                    .background(selected ? graphite : Mono.inset,
+                                in: RoundedRectangle(cornerRadius: MultiInterfaceMetrics.Radius.sm, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.isTool ? item.title : item.title.uppercased())
+                        .font(.system(size: 13, weight: .semibold))
+                    if !item.hint.isEmpty {
+                        Text(item.hint).font(.system(size: 12)).foregroundStyle(secondaryInk)
+                    }
+                }
+                Spacer()
+                Group {
+                    if selected {
+                        Keycap(text: "↩")
+                    } else if query.isEmpty && index < 9 {
+                        Text(String(index + 1)).font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(secondaryInk)
+                    }
+                }
+                .frame(width: 28).accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(ActionRowStyle(selected: selected, highlight: highlight))
+        .simultaneousGesture(TapGesture(count: 2).onEnded { model.select(item, files: files); close() })
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(item.title). \(item.hint)")
+        .accessibilityHint(model.text("Press Return or double-click to open."))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var emptyMessage: String {
+        if !query.isEmpty {
+            return russian ? "совпадений нет. измените запрос или очистите поиск." : "no matches. change or clear your search."
+        }
+        return model.text("This file type is not supported.") + " " +
+            (russian ? "выберите другой файл." : "choose a different file.")
+    }
+
+    private var actionList: some View {
+        let visible = items
+        return ScrollViewReader { proxy in
+            ZStack(alignment: .top) {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(Array(visible.enumerated()), id: \.element.id) { index, item in
+                            actionRow(item, at: index).id(item.id)
+                        }
+                        if visible.isEmpty {
+                            Text(emptyMessage).font(.body).foregroundStyle(secondaryInk)
+                                .multilineTextAlignment(.center).padding(24)
+                        }
+                    }.padding(6).overlayScrollbars()
+                }
+                .id(mode)
+                .transition(ShiftMotion.pageTransition(direction: mode == "tools" ? 1 : -1,
+                                                       reduced: reduceMotion || !animateMode))
+            }
+            .animation(reduceMotion || !animateMode ? nil : ShiftMotion.page, value: mode)
+            .monoSurface()
+            .clipShape(RoundedRectangle(cornerRadius: MultiInterfaceMetrics.Radius.lg, style: .continuous))
+            .onChange(of: selection) {
+                guard visible.indices.contains(selection) else { return }
+                // Never re-center a row under the pointer between clicks.
+                withAnimation(nil) { proxy.scrollTo(visible[selection].id) }
+            }
+            .onChange(of: query) {
+                if let first = visible.first { withAnimation(nil) { proxy.scrollTo(first.id, anchor: .top) } }
+            }
+        }
+    }
+
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
             HStack(spacing: 12) {
                 AppMark(size: 38)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(model.text("Choose an action")).font(.system(size: 20, weight: .semibold)).tracking(-0.4)
-                    Text(files.map(\.lastPathComponent).joined(separator: ", "))
-                        .font(.system(size: 11)).foregroundStyle(secondaryInk).lineLimit(1).truncationMode(.middle)
+                    Text(model.text("Choose an action")).font(.system(size: 22, weight: .semibold)).tracking(-0.45)
+                        .accessibilityAddTraits(.isHeader)
+                    let fileSummary = files.count > 1
+                        ? "\(files.count) · " + files.map(\.lastPathComponent).joined(separator: ", ")
+                        : (files.first?.lastPathComponent ?? "")
+                    Text(fileSummary)
+                        .font(.system(size: 12)).foregroundStyle(secondaryInk).lineLimit(1).truncationMode(.middle)
+                        .help(fileSummary)
                 }
                 Spacer(minLength: 0)
             }
-            Picker("", selection: $mode) {
-                Text(model.text("Formats")).tag("convert")
-                Text(model.text("Tools")).tag("tools")
-            }.pickerStyle(.segmented).accessibilityLabel(model.text("Choose an action"))
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(spacing: 4) {
-                        ForEach(items) { item in
-                            Button {
-                                if let index = items.firstIndex(where: { $0.id == item.id }) { selection = index }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: item.symbol).font(.system(size: 17)).frame(width: 30)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(item.title.lowercased()).font(.system(size: 12, weight: .medium))
-                                        Text(item.hint.lowercased()).font(.system(size: 11)).foregroundStyle(secondaryInk)
-                                    }
-                                    Spacer()
-                                    if items.indices.contains(selection) && items[selection].id == item.id {
-                                        Keycap(text: "↩").accessibilityHidden(true)
-                                    }
-                                }.padding(.horizontal, 12).padding(.vertical, 11).frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .buttonStyle(ActionRowStyle(selected: items.indices.contains(selection) && items[selection].id == item.id))
-                            .simultaneousGesture(TapGesture(count: 2).onEnded { model.select(item, files: files); close() })
-                            .id(item.id)
-                            .accessibilityElement(children: .combine)
-                            .accessibilityLabel("\(item.title). \(item.hint)")
-                            .accessibilityHint(model.text("Press Return or double-click to open."))
-                            .accessibilityAddTraits(items.indices.contains(selection) && items[selection].id == item.id ? .isSelected : [])
-                        }
-                        if items.isEmpty {
-                            Text(model.text("No files were created.")).font(.system(size: 12)).foregroundStyle(secondaryInk).padding(24)
-                        }
-                    }.padding(6)
-                }.monoSurface()
-                .onChange(of: selection) {
-                    guard items.indices.contains(selection) else { return }
-                    withAnimation(nil) { proxy.scrollTo(items[selection].id, anchor: .center) }
-                }
+            if hasTools {
+                Picker("", selection: Binding(get: { mode }, set: { next in
+                    animateMode = !reduceMotion && !MultiMotion.keyboard
+                    mode = next
+                })) {
+                    Text(model.text("Formats")).tag("convert")
+                    Text(model.text("Tools")).tag("tools")
+                }.pickerStyle(.segmented).labelsHidden().controlSize(.large)
+                    .accessibilityLabel(russian ? "группа действий" : "action group")
             }
+            if !baseItems.isEmpty {
+                ShiftSearchField(title: model.text("Search actions…"),
+                                 clearTitle: russian ? "очистить поиск" : "clear search",
+                                 query: $query, focused: $searchFocused, submit: openSelection)
+            }
+            actionList
             HStack(spacing: 5) {
                 Keycap(text: "↑"); Keycap(text: "↓")
-                Text(model.language == "ru" ? "выбрать" : "choose").font(.system(size: 10)).foregroundStyle(secondaryInk)
+                Text(russian ? "выбор" : "select").font(.system(size: 11)).foregroundStyle(secondaryInk)
+                if hasTools {
+                    Keycap(text: "⇥").padding(.leading, 6)
+                    Text(russian ? "раздел" : "group").font(.system(size: 11)).foregroundStyle(secondaryInk)
+                }
                 Spacer()
                 Button(model.text("Cancel"), action: close).buttonStyle(MonoButtonStyle()).keyboardShortcut(.cancelAction)
                 Button(model.text("Open"), action: openSelection).buttonStyle(MonoButtonStyle(primary: true))
@@ -599,16 +839,47 @@ struct ActionChooserView: View {
             }
         }
         .padding(22)
-        .frame(width: 520, height: 490)
-        .background(Mono.canvas).foregroundStyle(graphite).tint(graphite)
+        .frame(width: 520, height: 500)
+        .background(Mono.canvas).foregroundStyle(graphite).tint(Color(nsColor: MultiDesign.accent))
 
-        .focusable().focusEffectDisabled().focused($chooserFocused)
+        .focusable().focused($chooserFocused)
         .onAppear { chooserFocused = true }
+        .onReceive(NotificationCenter.default.publisher(for: .multiFindAction)) { _ in
+            if !baseItems.isEmpty { searchFocused = true }
+        }
         .onKeyPress(.downArrow) { selection = min(selection + 1, max(0, items.count - 1)); return .handled }
         .onKeyPress(.upArrow) { selection = max(selection - 1, 0); return .handled }
+        .onKeyPress(.tab) {
+            guard hasTools else { return .ignored }
+            animateMode = false
+            mode = mode == "convert" ? "tools" : "convert"
+            return .handled
+        }
+        .onKeyPress(.leftArrow) {
+            guard !searchFocused, hasTools else { return .ignored }
+            animateMode = false
+            mode = "convert"; return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            guard !searchFocused, hasTools else { return .ignored }
+            animateMode = false
+            mode = "tools"; return .handled
+        }
         .onKeyPress(.return) { openSelection(); return .handled }
-        .onKeyPress(.escape) { close(); return .handled }
-        .onChange(of: mode) { selection = 0; chooserFocused = true }
+        .onKeyPress(.escape) {
+            if !query.isEmpty { query = ""; return .handled }
+            close(); return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "123456789")) { press in
+            guard !searchFocused, query.isEmpty, let digit = Int(press.characters), digit >= 1, items.indices.contains(digit - 1) else {
+                return .ignored
+            }
+            selection = digit - 1
+            openSelection()
+            return .handled
+        }
+        .onChange(of: mode) { selection = 0 }
+        .onChange(of: query) { selection = 0 }
     }
 
     private func openSelection() {
@@ -628,72 +899,110 @@ struct OperationDetailsView: View {
     private var current: RecentOperation { model.operation(id: operation.id) ?? operation }
 
     var body: some View {
-        ScrollView {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 8) {
-                Label(current.title.lowercased(), systemImage: statusSymbol)
-                    .font(.system(.title2, weight: .semibold))
-                    .foregroundStyle(graphite)
-                Text(current.actionTitle.lowercased()).font(.system(.body, weight: .medium))
-                Text(detailCopy).font(.body).foregroundStyle(secondaryInk)
-                if let delivery = current.notificationDelivery {
-                    Text("\(model.text("Notifications")): \(delivery.lowercased())")
-                        .font(.footnote).foregroundStyle(secondaryInk)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(current.title.lowercased(), systemImage: statusSymbol)
+                            .font(.system(.title2, weight: .semibold))
+                            .foregroundStyle(graphite)
+                        Text(current.actionTitle.lowercased()).font(.system(.body, weight: .medium))
+                        Text(detailCopy).font(.body).foregroundStyle(secondaryInk)
+                        if let delivery = current.notificationDelivery {
+                            Text("\(model.text("Notifications")): \(delivery.lowercased())")
+                                .font(.footnote).foregroundStyle(secondaryInk)
+                        }
+                    }
+                    .padding(16).frame(maxWidth: .infinity, alignment: .leading).monoSurface()
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(model.text("Input files")).font(.headline)
+                        ForEach(Array(current.inputNames.enumerated()), id: \.offset) { _, name in
+                            Label(name, systemImage: "doc")
+                                .font(.body)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if !current.outputPaths.isEmpty {
+                            Text(model.text("Output files")).font(.headline).padding(.top, 8)
+                            ForEach(Array(current.outputPaths.enumerated()), id: \.offset) { _, path in
+                                Label(URL(fileURLWithPath: path).lastPathComponent, systemImage: "doc.badge.arrow.up")
+                                    .font(.body)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .help(path)
+                            }
+                        }
+                        ForEach(Array((current.failures ?? []).enumerated()), id: \.offset) { _, failure in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text([failure.fileName, failure.stage, failure.code].filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .font(.system(size: 12, weight: .medium)).foregroundStyle(graphite)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(failure.message).font(.system(size: 12)).foregroundStyle(secondaryInk)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(16).frame(maxWidth: .infinity, alignment: .leading).monoSurface()
                 }
+                .padding(.horizontal, 24)
+                .padding(.top, 20)
+                .padding(.bottom, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+                .overlayScrollbars()
             }
-            .padding(16).frame(maxWidth: .infinity, alignment: .leading).monoSurface()
+            Divider()
             VStack(alignment: .leading, spacing: 10) {
-                Text(model.text("Input files")).font(.headline)
-                ForEach(Array(current.inputNames.enumerated()), id: \.offset) { _, name in
-                    Label(name, systemImage: "doc")
-                        .font(.body)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                if !current.outputPaths.isEmpty {
-                    Text(model.text("Output files")).font(.headline).padding(.top, 8)
-                    ForEach(Array(current.outputPaths.enumerated()), id: \.offset) { _, path in
-                        Label(URL(fileURLWithPath: path).lastPathComponent, systemImage: "doc.badge.arrow.up")
-                            .font(.body)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                Text(model.text("Operation history is stored on this Mac."))
+                    .font(.footnote).foregroundStyle(secondaryInk)
+                if current.status == .running {
+                    Button(model.text("Stop")) { model.cancelOperation(id: current.id) }
+                        .buttonStyle(MonoButtonStyle())
+                } else if let first = current.outputPaths.first {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            historyActions
+                            Spacer(minLength: 0)
+                            outputActions(first)
+                        }
+                        VStack(spacing: 8) {
+                            historyActions.frame(maxWidth: .infinity, alignment: .leading)
+                            outputActions(first).frame(maxWidth: .infinity, alignment: .trailing)
+                        }
                     }
-                }
-                ForEach(Array((current.failures ?? []).enumerated()), id: \.offset) { _, failure in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text([failure.fileName, failure.stage, failure.code].filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.system(size: 12, weight: .medium)).foregroundStyle(graphite)
-                            .lineLimit(2)
-                        Text(failure.message).font(.system(size: 12)).foregroundStyle(secondaryInk)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                } else {
+                    historyActions
                 }
             }
-            .padding(16).frame(maxWidth: .infinity, alignment: .leading).monoSurface()
-            if current.status != .running { Spacer(minLength: 0) }
-            Text(model.text("Operation history is stored on this Mac."))
-                .font(.footnote).foregroundStyle(secondaryInk)
-            HStack {
-                Button(model.language == "ru" ? "удалить из истории" : "delete from history", action: delete)
-                    .buttonStyle(MonoButtonStyle()).disabled(current.status == .running)
-                if let first = current.outputPaths.first {
-                    Button(model.language == "ru" ? "открыть" : "open") { model.openOutput(at: first) }
-                    Button(model.text("Show outputs in Finder"), action: showInFinder)
-                        .buttonStyle(MonoButtonStyle())
-                }
-                Spacer()
-                if current.canUndo {
-                    Button(model.text("Undo"), action: undo)
-                        .buttonStyle(MonoButtonStyle())
-                }
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
         }
-        .padding(28)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(width: 560, height: 420)
-        .background(Mono.canvas).tint(graphite)
+        .frame(minWidth: 520, minHeight: 380)
+        .background(Mono.canvas).tint(Color(nsColor: MultiDesign.accent))
+    }
 
+    private var historyActions: some View {
+        HStack(spacing: 8) {
+            Button(model.language == "ru" ? "удалить из истории" : "delete from history", action: delete)
+                .buttonStyle(MonoButtonStyle())
+                .help(model.language == "ru" ? "файлы сохранятся" : "keeps the files")
+            if current.canUndo {
+                Button(model.text("Undo"), action: undo)
+                    .buttonStyle(MonoButtonStyle())
+                    .help(model.language == "ru" ? "переместить результаты в Корзину" : "move output files to Trash")
+            }
+        }
+    }
+
+    private func outputActions(_ first: String) -> some View {
+        HStack(spacing: 8) {
+            Button(model.text("Show in Finder"), action: showInFinder)
+                .buttonStyle(MonoButtonStyle())
+            Button(model.text("Open")) { model.openOutput(at: first) }
+                .buttonStyle(MonoButtonStyle(primary: true))
+                .keyboardShortcut(.defaultAction)
+                .help(URL(fileURLWithPath: first).lastPathComponent)
+        }
     }
 
     private var detailCopy: String {
@@ -718,4 +1027,9 @@ struct OperationDetailsView: View {
     }
 }
 
-extension Notification.Name { static let multiSidebarToggle = Notification.Name("multi.settings.sidebar.toggle") }
+extension Notification.Name {
+    static let multiSidebarToggle = Notification.Name("multi.settings.sidebar.toggle")
+    static let multiFindAction = Notification.Name("multi.chooser.find")
+    static let multiFindOperation = Notification.Name("multi.history.find")
+    static let multiOpenHistory = Notification.Name("multi.settings.open.history")
+}

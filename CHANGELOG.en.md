@@ -5,6 +5,19 @@
 User-facing changes to MultiShift. Versions refer to the published macOS app; repository-only
 work is listed separately. The project is in early 0.x development.
 
+## 0.4.4 · build 17 · 2026-12-30
+
+- Switch themes from the settings header. Choose System in Appearance to follow macOS.
+- Short transitions connect sections and highlight the selected action. Reduce Motion disables movement.
+- Press ⌘F in Settings to search history by file name, action or status. In the action chooser, the same shortcut focuses action search.
+- The editor adapts to narrow windows. Stop processing in the current window with Command-Period.
+- View complete file names and errors in operation details. Removing a history entry is distinct from undoing an operation.
+
+## 0.4.3 · build 16 · 2026-12-03
+
+- Added operation history in Settings, action search and dropping files on the menu bar icon.
+- Added batch tools, cancellation of long operations, blur and pixelation, background controls and PDF rotation and compression settings.
+
 ## Unreleased
 
 - Shared presentation with MultiSwitcher: Russian by default, English via a link,
