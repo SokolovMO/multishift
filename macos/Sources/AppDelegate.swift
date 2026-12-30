@@ -269,9 +269,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             button.imagePosition = .imageOnly
             button.toolTip = "multishift"
             button.setAccessibilityLabel("multishift")
+            button.appearsDisabled = !model.enabled
             button.target = self
             button.action = #selector(toggleStatusPopover(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            let dropView = StatusItemDropView(frame: button.bounds)
+            dropView.autoresizingMask = [.width, .height]
+            dropView.onDropFiles = { [weak self] urls in self?.showChooser(files: urls) }
+            button.addSubview(dropView)
         }
         statusItem = item
         item.menu = buildMenu()
@@ -298,7 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let menu = NSMenu(title: "multishift")
         menu.autoenablesItems = false
         menu.delegate = self
-        let state = NSMenuItem(title: model.enabled ? model.text("Pause MultiShift") : model.text("Resume MultiShift"),
+        let state = NSMenuItem(title: model.text("MultiShift active"),
                                action: #selector(toggleEnabled), keyEquivalent: "")
         state.tag = 100
         state.state = model.enabled ? .on : .off
@@ -310,7 +315,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let processing = NSMenuItem(title: "\(model.text("Operation in progress")) · \(model.longRunningOperationCount)",
                                         action: nil, keyEquivalent: "")
             processing.tag = 101
-            processing.isEnabled = false
+            let runningSub = NSMenu(title: processing.title)
+            runningSub.autoenablesItems = false
+            for op in model.recent where op.status == .running {
+                let stop = menuItem("\(model.text("Stop")) · \(op.inputNames.first ?? op.actionTitle)", #selector(cancelRecent(_:)))
+                stop.representedObject = op.id.uuidString
+                runningSub.addItem(stop)
+            }
+            if !runningSub.items.isEmpty { processing.submenu = runningSub }
+            else { processing.isEnabled = false }
             menu.addItem(processing)
         }
         let recent = NSMenuItem(title: model.text("Recent operations"), action: nil, keyEquivalent: "")
@@ -330,19 +343,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 let details = menuItem(model.text("Operation details"), #selector(openRecentDetails(_:)))
                 details.representedObject = record.id.uuidString
                 operationMenu.addItem(details)
-                let finder = menuItem(model.text("Show outputs in Finder"), #selector(showRecentInFinder(_:)))
-                finder.representedObject = record.id.uuidString
-                finder.isEnabled = !record.outputPaths.isEmpty
-                operationMenu.addItem(finder)
-                if record.canUndo {
-                    let undo = menuItem(model.text("Undo"), #selector(undoRecent(_:)))
-                    undo.representedObject = record.id.uuidString
-                    operationMenu.addItem(undo)
+                if record.status == .running {
+                    let stop = menuItem(model.text("Stop"), #selector(cancelRecent(_:)))
+                    stop.representedObject = record.id.uuidString
+                    operationMenu.addItem(stop)
+                } else {
+                    let finder = menuItem(model.text("Show outputs in Finder"), #selector(showRecentInFinder(_:)))
+                    finder.representedObject = record.id.uuidString
+                    finder.isEnabled = !record.outputPaths.isEmpty
+                    operationMenu.addItem(finder)
+                    if record.canUndo {
+                        let undo = menuItem(model.text("Undo"), #selector(undoRecent(_:)))
+                        undo.representedObject = record.id.uuidString
+                        operationMenu.addItem(undo)
+                    }
                 }
                 item.submenu = operationMenu
                 item.toolTip = record.detail
                 sub.addItem(item)
             }
+            sub.addItem(.separator())
+            sub.addItem(menuItem(model.language == "ru" ? "открыть всю историю…" : "open full history…", #selector(openHistory)))
         }
         recent.submenu = sub
         menu.addItem(recent)
@@ -351,6 +372,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         settingsItem.keyEquivalent = ","
         settingsItem.keyEquivalentModifierMask = .command
         menu.addItem(settingsItem)
+        if UpdateController.shared.isConfigured {
+            menu.addItem(menuItem(model.text("Check for updates…"), #selector(checkForUpdates)))
+        }
         menu.addItem(menuItem(model.text("How to use"), #selector(showWelcome)))
         menu.addItem(.separator())
         let quitItem = NSMenuItem(title: model.text("Quit MultiShift"),
@@ -378,10 +402,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func refreshStatusMenu() {
-        statusItem?.button?.toolTip = model.enabled ? "multishift" : model.text("Pause MultiShift")
+        statusItem?.button?.appearsDisabled = !model.enabled
+        statusItem?.button?.toolTip = model.enabled ? "multishift" : (model.language == "ru" ? "multishift приостановлен" : "multishift paused")
         guard let menu = statusItem?.menu else { return }
         if let state = menu.item(withTag: 100) {
-            state.title = model.enabled ? model.text("Pause MultiShift") : model.text("Resume MultiShift")
+            state.title = model.text("MultiShift active")
             state.state = model.enabled ? .on : .off
         }
         if let processing = menu.item(withTag: 101) {
@@ -396,6 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     item.isEnabled = record != nil
                     if item.action == #selector(showRecentInFinder(_:)) { item.isEnabled = record?.outputPaths.isEmpty == false }
                     if item.action == #selector(undoRecent(_:)) { item.isEnabled = record?.canUndo == true }
+                    if item.action == #selector(cancelRecent(_:)) { item.isEnabled = record?.status == .running }
                 }
                 if let submenu = item.submenu { refresh(submenu) }
             }
@@ -416,7 +442,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func toggleEnabled() { updateEnabled(!model.enabled) }
 
-    @objc private func openFiles() {
+    @objc func openFiles() {
         let panel = NSOpenPanel()
         setAppearance(panel)
         panel.allowsMultipleSelection = true
@@ -507,13 +533,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
-        let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
-        let editMenu = NSMenu(title: "Edit")
-        for (title, selector, key) in [("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
+        let ru = model.language == "ru"
+        let editTitle = ru ? "правка" : "edit"
+        let editItem = NSMenuItem(title: editTitle, action: nil, keyEquivalent: "")
+        let editMenu = NSMenu(title: editTitle)
+        let editActions: [(String, String, String)] = ru
+            ? [("отменить", "undo:", "z"), ("вырезать", "cut:", "x"), ("скопировать", "copy:", "c"), ("вставить", "paste:", "v"), ("выбрать всё", "selectAll:", "a")]
+            : [("undo", "undo:", "z"), ("cut", "cut:", "x"), ("copy", "copy:", "c"), ("paste", "paste:", "v"), ("select all", "selectAll:", "a")]
+        for (title, selector, key) in editActions {
             editMenu.addItem(withTitle: title, action: Selector(selector), keyEquivalent: key)
         }
+        let find = menuItem(ru ? "найти" : "find", #selector(focusSearch))
+        find.keyEquivalent = "f"
+        find.keyEquivalentModifierMask = .command
+        editMenu.addItem(.separator())
+        editMenu.addItem(find)
         editItem.submenu = editMenu; mainMenu.addItem(editItem)
         app.mainMenu = mainMenu
+    }
+
+    @objc private func focusSearch() {
+        guard let key = app.keyWindow else { return }
+        if key === chooserWindow {
+            NotificationCenter.default.post(name: .multiFindAction, object: nil)
+        } else if key === settingsWindow {
+            NotificationCenter.default.post(name: .multiFindOperation, object: nil)
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -541,6 +586,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func undoRecent(_ sender: NSMenuItem) {
         guard let id = operationID(sender) else { return }
         model.undoOperation(id: id)
+    }
+
+    @objc private func cancelRecent(_ sender: NSMenuItem) {
+        guard let id = operationID(sender) else { return }
+        model.cancelOperation(id: id)
+    }
+
+    @objc private func openHistory() {
+        showSettings()
+        NotificationCenter.default.post(name: .multiOpenHistory, object: nil)
+    }
+
+    @objc private func checkForUpdates() {
+        UpdateController.shared.checkNow()
+    }
+
+    func openOperationDetails(id: UUID) {
+        showOperation(id: id)
+    }
+
+    func clearHistoryWithConfirmation() {
+        let ru = model.language == "ru"
+        MultiDeletionConfirmation.request(window: settingsWindow, defaults: AppModel.defaults, kind: "history",
+            title: ru ? "очистить историю операций?" : "clear operation history?",
+            detail: ru ? "файлы сохранятся. откат по прошлым записям станет недоступен." : "files are preserved. undo from past records will no longer be available.",
+            russian: ru) { [weak self] in
+                try self?.model.clearHistory()
+            }
     }
 
     private func operationID(_ sender: NSMenuItem) -> UUID? {
@@ -572,10 +645,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         })
         if let operationWindow {
             operationWindow.title = operation.title.lowercased()
-            operationWindow.contentView = NSHostingView(rootView: root)
+            let hosting = NSHostingView(rootView: root)
+            hosting.sizingOptions = []
+            operationWindow.contentView = hosting
         } else {
-            operationWindow = makeWindow(title: operation.title.lowercased(), size: NSSize(width: 560, height: 420),
-                                         resizable: false, root: root)
+            operationWindow = makeWindow(title: operation.title.lowercased(), size: NSSize(width: 560, height: 460),
+                                         resizable: true, root: root)
+            operationWindow?.contentMinSize = NSSize(width: 520, height: 380)
         }
         (operationWindow as? MultiBoundedWindow)?.onDeleteSelection = { [weak self] in self?.deleteHistoryEntry(id: id) }
         present(operationWindow)
@@ -872,17 +948,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard !files.isEmpty else { return }
         pendingOpenFiles = files
         let view = ActionChooserView(model: model, files: files) { [weak self] in self?.chooserWindow?.close() }
-        chooserWindow = makeWindow(title: model.text("Choose an action"), size: NSSize(width: 520, height: 480),
+        chooserWindow = makeWindow(title: model.text("Choose an action"), size: NSSize(width: 520, height: 500),
                                    resizable: false, root: view)
         present(chooserWindow)
     }
 
-    func openEditor(files: [URL], action: ActionItem) {
+    func openEditor(files: [URL], action: ActionItem, totalFileCount: Int = 0) {
         guard !files.isEmpty else { return }
+        weak var editorPanel: NSWindow?
         let panel = makeWindow(title: action.title.lowercased(), size: NSSize(width: 1000, height: 680), resizable: true,
-                               root: NativeFileEditor(model: model, files: files, action: action) { [weak self] in
-            self?.managedWindows.values.first(where: { $0.identifier == NSUserInterfaceItemIdentifier("MultiShift.Editor") && $0.isVisible })?.close()
+                               root: NativeFileEditor(model: model, files: files, action: action,
+                                                      totalFileCount: max(files.count, totalFileCount)) {
+            editorPanel?.close()
         })
+        editorPanel = panel
         panel.identifier = NSUserInterfaceItemIdentifier("MultiShift.Editor")
         MultiWindowPolicy.configure(panel, minimum: NSSize(width: 880, height: 560), maximum: MultiInterfaceMetrics.editorMaximum)
         present(panel)
@@ -1027,6 +1106,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         model.wheel.isPresented = false
         model.wheel.selectedIndex = nil
+        model.wheel.fileCount = wheelFiles.count
+        model.wheel.triggerLabel = model.trigger == "ctrl" ? "⌃" : model.trigger == "alt" ? "⌥" : "⇧"
+        model.wheel.hasTools = !model.toolActions(for: wheelFiles).isEmpty
         wheelInteraction.begin(at: position)
         dragPasteboardChange = NSPasteboard(name: .drag).changeCount
         panel.contentView = NSHostingView(rootView: WheelView(model: model, wheel: model.wheel, geometry: wheelGeometry))
@@ -1048,6 +1130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             geometry: wheelGeometry, count: model.wheel.items.count)
         if model.wheel.selectedIndex != wheelInteraction.selectedIndex {
             model.wheel.selectedIndex = wheelInteraction.selectedIndex
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         }
     }
 
@@ -1063,6 +1146,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func hideWheel() {
         let outgoing = dragPanel
         let outgoingActivity = wheelActivity
+        // End only this gesture's activity. A new one may begin during the fade.
+        let finish: @MainActor @Sendable () -> Void = {
+            if let outgoingActivity { ProcessInfo.processInfo.endActivity(outgoingActivity) }
+        }
         wheelActivity = nil
         dragPanel = nil
         wheelInteraction.cancel()
@@ -1074,10 +1161,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 context.timingFunction = MultiMotion.timing
                 outgoing.animator().alphaValue = 0
             } completionHandler: {
-                outgoing.orderOut(nil)
-                if let outgoingActivity { ProcessInfo.processInfo.endActivity(outgoingActivity) }
+                Task { @MainActor in
+                    outgoing.orderOut(nil)
+                    finish()
+                }
             }
-        } else if let outgoingActivity { ProcessInfo.processInfo.endActivity(outgoingActivity) }
+        } else { finish() }
         model.wheel = WheelPresentation()
         wheelFiles = []
         lastFiles = []
@@ -1243,4 +1332,38 @@ private final class NonActivatingPanel: NSPanel {
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+}
+
+/// Accepts file drags dropped onto the menu bar status item while leaving normal clicks to NSMenu.
+@MainActor
+private final class StatusItemDropView: NSView {
+    var onDropFiles: (([URL]) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // Intercept only while a drag session is active; normal clicks stay 100% native on NSStatusBarButton.
+        guard NSEvent.pressedMouseButtons & 1 != 0 else { return nil }
+        return super.hitTest(point)
+    }
+
+    private func fileURLs(from info: NSDraggingInfo) -> [URL] {
+        info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        fileURLs(from: sender).isEmpty ? [] : .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = fileURLs(from: sender)
+        guard !urls.isEmpty else { return false }
+        onDropFiles?(urls)
+        return true
+    }
 }

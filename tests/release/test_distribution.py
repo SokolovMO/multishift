@@ -34,7 +34,10 @@ class DistributionTests(unittest.TestCase):
                  for node in document.findall('./channel/item/description')}
         self.assertEqual(set(notes), {'ru', 'en'})
         self.assertTrue(all('source.tar.gz' in text for text in notes.values()))
-        self.assertIn('Homebrew', notes['ru'])
+        self.assertIn('Исходный код выпуска', notes['ru'])
+        self.assertIn('Release source code', notes['en'])
+        self.assertTrue(all('href="https://sokolovmo.ru/multishift/source.tar.gz"' in text for text in notes.values()))
+        self.assertNotEqual(notes['ru'], notes['en'])
 
     def test_reject_unsafe_release_addresses(self):
         for value in ['http://host/app', 'https://user:secret@host/app', 'https://host/app?token=1', 'https://host/app#part']:

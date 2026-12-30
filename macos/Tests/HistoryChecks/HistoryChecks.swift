@@ -9,6 +9,15 @@ import AppKit
             RecentOperation(id: UUID(), actionTitle: "test", title: "fixture", detail: "", inputNames: [], outputPaths: [file.path], outputFingerprints: [], date: Date(), status: status, failureCount: 0)
         }
         let first = entry(.completed), second = entry(.failed)
+        var searchable = first
+        searchable.inputNames = ["фото.PNG", "MiXeD имя.jpg"]
+        searchable.actionTitle = "Сжатие"
+        searchable.title = "Готово"
+        for query in ["  ", "фОто", " mixed ", "ЖАТ", "готово", "ReSuLT.txt"] {
+            precondition(searchable.matchesSearch(query), "missing match for \(query)")
+        }
+        precondition(!searchable.matchesSearch("unrelated.pdf"))
+        precondition(!searchable.matchesSearch(root.path), "folder paths must not produce invisible matches")
         let url = root.appendingPathComponent("operations.json")
         try JSONEncoder().encode([first, second]).write(to: url)
         let model = AppModel()

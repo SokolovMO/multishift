@@ -128,6 +128,18 @@ final class EngineClientTests: XCTestCase {
             guard case EngineClientError.failedExit = error else { return XCTFail("unexpected error: \(error)") }
         }
     }
+
+    func testCancelsLongRunningWorkerThroughHandle() throws {
+        let script = try worker("cat >/dev/null; sleep 10")
+        defer { try? FileManager.default.removeItem(at: script) }
+        let handle = EngineTaskHandle()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { handle.cancel() }
+        let started = Date()
+        XCTAssertThrowsError(try EngineClient().execute(executable: script, request: ["request_id": UUID().uuidString], handle: handle)) { error in
+            guard case EngineClientError.cancelled = error else { return XCTFail("unexpected error: \(error)") }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3.0)
+    }
 }
 
 private final class FakeNotificationGateway: NotificationGateway {

@@ -1139,26 +1139,48 @@ class MultiThemeChoiceButton: NSButton {
         let clip = NSBezierPath(roundedRect: preview, xRadius: MultiInterfaceMetrics.Radius.xs, yRadius: MultiInterfaceMetrics.Radius.xs)
         NSGraphicsContext.saveGraphicsState()
         clip.addClip()
-        NSColor(white: value == "dark" ? 0.09 : 0.96, alpha: 1).setFill(); clip.fill()
-        NSColor(white: value == "dark" ? 0.18 : 0.87, alpha: 1).setFill()
-        NSBezierPath(roundedRect: NSRect(x: preview.minX, y: preview.minY, width: 25, height: 55), xRadius: MultiInterfaceMetrics.Radius.xs, yRadius: MultiInterfaceMetrics.Radius.xs).fill()
-        let symbol = value == "dark" ? "moon" : (value == "light" ? "sun.max" : "circle.lefthalf.filled")
-        let ink: NSColor = value == "dark" ? .white : .black
-        if value == "light" {
-            // Keep the light preview black even when its containing button inherits dark Aqua.
-            ink.setStroke()
-            let center = NSPoint(x: preview.midX + 10, y: preview.midY)
-            let sun = NSBezierPath(ovalIn: NSRect(x: center.x - 3, y: center.y - 3, width: 6, height: 6))
-            for ray in 0..<8 {
-                let angle = CGFloat(ray) * .pi / 4
-                sun.move(to: NSPoint(x: center.x + cos(angle) * 6, y: center.y + sin(angle) * 6))
-                sun.line(to: NSPoint(x: center.x + cos(angle) * 8, y: center.y + sin(angle) * 8))
+        if value == "system" {
+            let splitX = preview.midX
+            let leftRect = NSRect(x: preview.minX, y: preview.minY, width: splitX - preview.minX, height: preview.height)
+            let rightRect = NSRect(x: splitX, y: preview.minY, width: preview.maxX - splitX, height: preview.height)
+            NSColor(white: 0.96, alpha: 1).setFill(); leftRect.fill()
+            NSColor(white: 0.87, alpha: 1).setFill()
+            NSRect(x: preview.minX, y: preview.minY, width: 22, height: preview.height).fill()
+            NSColor(white: 0.09, alpha: 1).setFill(); rightRect.fill()
+            NSColor(white: 0.16, alpha: 1).setFill()
+            NSRect(x: splitX, y: preview.minY, width: 1, height: preview.height).fill()
+            let badgeRect = NSRect(x: splitX - 11, y: preview.midY - 11, width: 22, height: 22)
+            NSColor(white: 0.96, alpha: 0.92).setFill()
+            NSBezierPath(ovalIn: badgeRect).fill()
+            if let image = NSImage(systemSymbolName: "circle.lefthalf.filled", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 14, weight: .regular))?
+                .withSymbolConfiguration(.init(paletteColors: [.black])) {
+                image.isTemplate = false
+                let size = image.size
+                image.draw(in: NSRect(x: splitX - size.width / 2, y: preview.midY - size.height / 2, width: size.width, height: size.height))
             }
-            sun.lineWidth = 1.2; sun.lineCapStyle = .round; sun.stroke()
-        } else if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 16, weight: .regular))?.withSymbolConfiguration(.init(paletteColors: [ink])) {
-            image.isTemplate = false
-            let size = image.size
-            image.draw(in: NSRect(x: preview.midX + 10 - size.width / 2, y: preview.midY - size.height / 2, width: size.width, height: size.height))
+        } else {
+            NSColor(white: value == "dark" ? 0.09 : 0.96, alpha: 1).setFill(); clip.fill()
+            NSColor(white: value == "dark" ? 0.18 : 0.87, alpha: 1).setFill()
+            NSBezierPath(roundedRect: NSRect(x: preview.minX, y: preview.minY, width: 25, height: 55), xRadius: MultiInterfaceMetrics.Radius.xs, yRadius: MultiInterfaceMetrics.Radius.xs).fill()
+            let symbol = value == "dark" ? "moon" : "sun.max"
+            let ink: NSColor = value == "dark" ? .white : .black
+            if value == "light" {
+                // Keep the light preview black even when its containing button inherits dark Aqua.
+                ink.setStroke()
+                let center = NSPoint(x: preview.midX + 10, y: preview.midY)
+                let sun = NSBezierPath(ovalIn: NSRect(x: center.x - 3, y: center.y - 3, width: 6, height: 6))
+                for ray in 0..<8 {
+                    let angle = CGFloat(ray) * .pi / 4
+                    sun.move(to: NSPoint(x: center.x + cos(angle) * 6, y: center.y + sin(angle) * 6))
+                    sun.line(to: NSPoint(x: center.x + cos(angle) * 8, y: center.y + sin(angle) * 8))
+                }
+                sun.lineWidth = 1.2; sun.lineCapStyle = .round; sun.stroke()
+            } else if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 16, weight: .regular))?.withSymbolConfiguration(.init(paletteColors: [ink])) {
+                image.isTemplate = false
+                let size = image.size
+                image.draw(in: NSRect(x: preview.midX + 10 - size.width / 2, y: preview.midY - size.height / 2, width: size.width, height: size.height))
+            }
         }
         NSGraphicsContext.restoreGraphicsState()
         MultiDesign.line.setStroke(); clip.lineWidth = 0.6; clip.stroke()

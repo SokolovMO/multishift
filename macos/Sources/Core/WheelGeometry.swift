@@ -23,7 +23,8 @@ public struct WheelGeometry: Equatable, Sendable {
         guard count > 0, point.x.isFinite, point.y.isFinite else { return nil }
         let dx = point.x - center.x, dy = point.y - center.y
         let radius = hypot(dx, dy)
-        guard radius > cancelRadius, radius <= outerRadius else { return nil }
+        // Only the inner cancel hub cancels selection; flicking past outerRadius still picks the aimed sector.
+        guard radius > cancelRadius else { return nil }
         let step = 2 * Double.pi / Double(count)
         let angle = (atan2(dy, dx) + .pi / 2 + step / 2 + 2 * .pi)
             .truncatingRemainder(dividingBy: 2 * .pi)

@@ -64,6 +64,14 @@ struct OutputFingerprint: Codable, Equatable {
 }
 
 struct RecentOperation: Identifiable, Codable {
+    func matchesSearch(_ query: String) -> Bool {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return true }
+        return actionTitle.localizedStandardContains(needle) || title.localizedStandardContains(needle)
+            || inputNames.contains { $0.localizedStandardContains(needle) }
+            || outputPaths.contains { URL(fileURLWithPath: $0).lastPathComponent.localizedStandardContains(needle) }
+    }
+
     let id: UUID
     var actionTitle: String
     var title: String
@@ -93,8 +101,9 @@ final class WheelPresentation: ObservableObject {
     @Published var selectedIndex: Int?
     @Published var mode = "convert"
     @Published var isPresented = false
-
-
+    @Published var fileCount = 0
+    @Published var triggerLabel = "⇧"
+    @Published var hasTools = false
 }
 
 final class AppModel: ObservableObject {
@@ -139,6 +148,7 @@ final class AppModel: ObservableObject {
     let helperURL: URL
     var hasActiveFileOperations: Bool { !activeOperations.isEmpty || !undoOperations.isEmpty }
     private var activeOperations: [UUID: [URL]] = [:]
+    private var operationHandles: [UUID: EngineTaskHandle] = [:]
     private var operationSummaries: [UUID: String] = [:]
     private var operationStartTimes: [UUID: TimeInterval] = [:]
     private var progressOperations = Set<UUID>()
@@ -154,7 +164,7 @@ final class AppModel: ObservableObject {
         customOutputPath = Self.defaults.string(forKey: OutputFolderPreference.pathKey) ?? ""
         jpgQuality = Self.defaults.object(forKey: "jpg_quality") as? Int ?? 90
         pdfDPI = Self.defaults.object(forKey: "pdf_dpi") as? Int ?? 200
-        loginEnabled = Self.hasLegacyLoginAgent()
+        loginEnabled = Self.isLoginItemEnabled()
         helperURL = Bundle.main.bundleURL
             .appendingPathComponent("Contents/Resources/MultiShiftEngine/MultiShiftEngine")
         notificationPermission = text("Unknown")
@@ -280,6 +290,14 @@ final class AppModel: ObservableObject {
             "Choose another output folder to save the completed files.": "Выберите другую папку, чтобы сохранить готовые файлы.",
             "The results could not be saved to the selected folder.": "Не удалось сохранить результаты в выбранную папку.",
             "Notifications": "Уведомления",
+            "History": "История",
+            "Clear history": "Очистить историю",
+            "Stop": "Остановить",
+            "Check for updates…": "Проверить обновления…",
+            "This file type is not supported.": "Этот тип файлов не поддерживается.",
+            "No tools for this file type.": "Для этого типа файлов нет инструментов.",
+            "Search actions…": "Поиск действия…",
+            "MultiShift active": "MultiShift активен",
             "Permission": "Разрешение",
             "Last send": "Последняя отправка",
             "Test notification": "Проверить уведомление",
@@ -434,7 +452,7 @@ final class AppModel: ObservableObject {
             return names.map { key, ru, en, icon in
                 ActionItem(id: "tool:\(key)", title: (language == "ru" ? ru : en).lowercased(),
                            shortTitle: (language == "ru" ? ru : en).lowercased(),
-                           hint: Self.toolHint(key, language: language), symbol: icon)
+                           hint: Self.toolHint(key, language: language, media: mediaFile), symbol: icon)
             }
         }
         return formatItems
@@ -443,10 +461,18 @@ final class AppModel: ObservableObject {
     private static func formatSymbol(_ format: String) -> String {
         switch format {
         case "PDF": return "doc.richtext"
-        case "DOCX": return "doc.text"
+        case "DOCX", "MD": return "doc.text"
         case "TXT": return "doc.plaintext"
+        case "HTML": return "globe"
+        case "SVG": return "scribble"
         case "ICO": return "app"
         case "GIF": return "play.rectangle"
+        case "MP3", "WAV", "FLAC", "M4A", "AAC", "OGG", "OPUS", "WMA", "AIFF": return "waveform"
+        case "MP4", "MKV", "WEBM", "MOV", "AVI": return "film"
+        case "ZIP", "TAR", "TAR.GZ", "TAR.XZ", "TAR.BZ2": return "archivebox"
+        case "XLSX", "CSV", "TSV": return "tablecells"
+        case "JSON": return "curlybraces"
+        case "SRT", "VTT", "ASS": return "captions.bubble"
         default: return "photo"
         }
     }
@@ -459,12 +485,12 @@ final class AppModel: ObservableObject {
             Task { @MainActor [weak self] in self?.delegate?.confirmCombination(files: files, action: action) }
             return
         }
-        let editor = ["Trim", "Crop", "Add BG", "Annotate", "Redact", "Edit", "Metadata", "Compress", "Resize", "Protect"]
+        let editor = ["Trim", "Crop", "Add BG", "Annotate", "Redact", "Edit", "Metadata", "Compress", "Resize", "Protect", "Rotate"]
         if action.isTool, editor.contains(action.id.replacingOccurrences(of: "tool:", with: "")) {
             let name = action.id.replacingOccurrences(of: "tool:", with: "")
-            let firstOnly = ["Crop", "Add BG", "Annotate", "Redact", "Edit", "Metadata", "Protect", "Trim"].contains(name)
+            let firstOnly = ["Crop", "Annotate", "Redact", "Trim"].contains(name)
             let selected = firstOnly ? Array(files.prefix(1)) : files
-            Task { @MainActor [weak self] in self?.delegate?.openEditor(files: selected, action: action) }
+            Task { @MainActor [weak self] in self?.delegate?.openEditor(files: selected, action: action, totalFileCount: files.count) }
         } else {
             perform(action: action.id, files: files)
         }
@@ -500,6 +526,7 @@ final class AppModel: ObservableObject {
                          completion: @escaping (PreviewInfo?, [String: String], String?) -> Void) {
         let coordinator = FileJobCoordinator()
         let id = UUID()
+        let lang = self.language
         DispatchQueue.global(qos: .userInitiated).async {
             var stagedJob: StagedJob?
             var previewURL: URL?
@@ -509,7 +536,7 @@ final class AppModel: ObservableObject {
                 let stagedURL = job.inputs[0].stagedURL
                 let requestID = UUID().uuidString
                 let previewResponse = try EngineClient().execute(executable: self.helperURL, request: [
-                    "request_id": requestID, "operation": "preview", "path": stagedURL.path, "max_side": maxSide
+                    "request_id": requestID, "operation": "preview", "path": stagedURL.path, "max_side": maxSide, "language": lang
                 ])
                 guard let preview = previewResponse["preview"] as? [String: Any],
                       let previewPath = preview["path"] as? String else {
@@ -581,18 +608,23 @@ final class AppModel: ObservableObject {
         let outputMode = self.output
         let quality = self.jpgQuality
         let dpi = self.pdfDPI
+        let lang = self.language
+        let handle = EngineTaskHandle()
+        operationHandles[id] = handle
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            var stagedJob: StagedJob?
             do {
                 let destination = outputMode == "custom" ? try OutputFolderPreference.resolve(defaults: Self.defaults) : nil
                 let job = try coordinator.stage(files, id: id, allowFolders: action == "convert:ZIP" || action == "convert:TAR.GZ")
+                stagedJob = job
                 let request: [String: Any] = [
-                    "request_id": id.uuidString, "action": action,
+                    "request_id": id.uuidString, "action": action, "language": lang,
                     "files": job.inputs.map { $0.stagedURL.path },
                     "parameters": parameters,
                     "settings": ["output": outputMode == "custom" ? "next" : outputMode, "jpg_quality": quality, "pdf_dpi": dpi],
                 ]
-                let response = try EngineClient().execute(executable: self.helperURL, request: request)
+                let response = try EngineClient().execute(executable: self.helperURL, request: request, handle: handle)
                 let summary = OperationSummary.describe(response["metrics"] as? [String: Any] ?? [:], language: self.language)
                 DispatchQueue.main.async { self.operationSummaries[id] = summary }
                 let rawOutputs = response["outputs"] as? [String] ?? []
@@ -699,25 +731,35 @@ final class AppModel: ObservableObject {
                                               progress: progress, completion: completion)
                     }
                 }
+            } catch EngineClientError.cancelled {
+                if let stagedJob { coordinator.remove(stagedJob) }
+                DispatchQueue.main.async {
+                    self.finishOperation(id: id, action: action, files: files, outputs: [], failures: [],
+                                         status: .cancelled, detail: self.text("Operation cancelled."),
+                                         progress: progress, completion: completion, postNotification: false)
+                }
             } catch FileJobError.missingInput(let index) {
+                if let stagedJob { coordinator.remove(stagedJob) }
                 DispatchQueue.main.async {
                     self.finishOperation(id: id, action: action, files: files, outputs: [],
                                          failures: [OperationFailure(inputIndex: index,
                                                                      fileName: files.indices.contains(index) ? files[index].lastPathComponent : "",
                                                                      stage: "read", code: "input_missing",
-                                                                     message: "The source file could not be found.")],
+                                                                     message: lang == "ru" ? "Исходный файл не найден." : "The source file could not be found.")],
                                          progress: progress, completion: completion)
                 }
             } catch FileJobError.unsupportedInput(let index) {
+                if let stagedJob { coordinator.remove(stagedJob) }
                 DispatchQueue.main.async {
                     self.finishOperation(id: id, action: action, files: files, outputs: [],
                                          failures: [OperationFailure(inputIndex: index,
                                                                      fileName: files.indices.contains(index) ? files[index].lastPathComponent : "",
                                                                      stage: "validate", code: "unsupported_input",
-                                                                     message: "Choose a file rather than a folder.")],
+                                                                     message: lang == "ru" ? "Выберите файл, а не папку." : "Choose a file rather than a folder.")],
                                          progress: progress, completion: completion)
                 }
             } catch {
+                if let stagedJob { coordinator.remove(stagedJob) }
                 let safe = EngineClient.safeDetail(error.localizedDescription)
                 let failure = OperationFailure(inputIndex: nil, fileName: "", stage: "engine",
                                                code: "engine_error",
@@ -742,6 +784,7 @@ final class AppModel: ObservableObject {
         let notify = postNotification && OperationFeedbackPolicy.shouldNotify(
             elapsed: ProcessInfo.processInfo.systemUptime - started, applicationActive: NSApp.isActive)
         activeOperations.removeValue(forKey: id)
+        operationHandles.removeValue(forKey: id)
         progressOperations.remove(id)
         refreshOperationState()
         let status = explicitStatus ?? (outputs.isEmpty ? .failed : (failures.isEmpty ? .completed : .partial))
@@ -886,9 +929,23 @@ final class AppModel: ObservableObject {
         return text(key)
     }
 
+    @MainActor func cancelOperation(id: UUID) {
+        operationHandles[id]?.cancel()
+    }
+
     @MainActor func deleteHistoryEntry(id: UUID) throws {
         guard let entry = recent.first(where: { $0.id == id }), entry.canDeleteFromHistory else { return }
         let remaining = recent.filter { $0.id != id }
+        let url = Self.operationsURL
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(remaining).write(to: url, options: .atomic)
+        recent = remaining
+        delegate?.refreshStatusMenu()
+    }
+
+    @MainActor func clearHistory() throws {
+        let remaining = recent.filter { !$0.canDeleteFromHistory }
+        guard remaining.count != recent.count else { return }
         let url = Self.operationsURL
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(remaining).write(to: url, options: .atomic)
@@ -928,6 +985,7 @@ final class AppModel: ObservableObject {
 
     func setLoginItem(_ enabled: Bool) {
         guard MultiAuditEnvironment.root == nil else { return }
+        guard enabled != Self.isLoginItemEnabled() else { return }
         let legacyAgent = Self.legacyAgentURL
         if enabled {
             do {
@@ -938,7 +996,7 @@ final class AppModel: ObservableObject {
                 }
                 loginEnabled = true
             } catch {
-                loginEnabled = Self.hasLegacyLoginAgent()
+                loginEnabled = Self.isLoginItemEnabled()
                 showError(title: text("Couldn't finish"), detail: error.localizedDescription)
             }
         } else {
@@ -953,6 +1011,14 @@ final class AppModel: ObservableObject {
 
     private static let legacyAgentURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/LaunchAgents/com.multiswitcher.multishift.plist")
+
+    private static func isLoginItemEnabled() -> Bool {
+        guard MultiAuditEnvironment.root == nil else { return hasLegacyLoginAgent() }
+        if #available(macOS 13.0, *), SMAppService.mainApp.status == .enabled {
+            return true
+        }
+        return hasLegacyLoginAgent()
+    }
 
     private static func hasLegacyLoginAgent() -> Bool {
         FileManager.default.fileExists(atPath: legacyAgentURL.path)
@@ -987,10 +1053,14 @@ final class AppModel: ObservableObject {
         return (["PNG": "Без потерь · прозрачность", "JPG": "Компактный универсальный", "WEBP": "Для веба", "PDF": "Документ"][target] ?? "Создать копию \(target)").lowercased()
     }
 
-    private static func toolHint(_ key: String, language: String) -> String {
+    private static func toolHint(_ key: String, language: String, media: Bool = false) -> String {
+        if key == "Merge" {
+            if media { return (language == "ru" ? "Объединить медиа" : "Join media clips").lowercased() }
+            return (language == "ru" ? "Объединить PDF" : "Join PDF files").lowercased()
+        }
         let hints = language == "ru"
-            ? ["Compress": "Уменьшить размер", "Resize": "Изменить размеры", "Crop": "Обрезать кадр", "Edit": "Настроить изображение", "Annotate": "Добавить разметку", "Redact": "Скрыть личные данные", "Add BG": "Добавить фон", "Metadata": "Посмотреть или удалить данные", "Split": "По странице в файл", "Rotate": "Повернуть страницы", "Merge": "Объединить PDF", "Protect": "Добавить пароль", "Extract": "Извлечь изображения"]
-            : ["Compress": "Reduce file size", "Resize": "Change dimensions", "Crop": "Trim the image", "Edit": "Adjust the image", "Annotate": "Add markup", "Redact": "Hide private data", "Add BG": "Add a backdrop", "Metadata": "View or remove data", "Split": "One page per file", "Rotate": "Rotate pages", "Merge": "Join PDF files", "Protect": "Add a password", "Extract": "Extract images"]
+            ? ["Compress": "Уменьшить размер", "Resize": "Изменить размеры", "Crop": "Обрезать кадр", "Trim": "Обрезать по времени", "Edit": "Настроить параметры", "Annotate": "Добавить разметку", "Redact": "Скрыть личные данные", "Add BG": "Добавить фон", "Metadata": "Посмотреть или удалить данные", "Split": "По странице в файл", "Rotate": "Повернуть страницы", "Protect": "Добавить пароль", "Extract": "Извлечь изображения"]
+            : ["Compress": "Reduce file size", "Resize": "Change dimensions", "Crop": "Trim the image", "Trim": "Trim clip range", "Edit": "Adjust settings", "Annotate": "Add markup", "Redact": "Hide private data", "Add BG": "Add a backdrop", "Metadata": "View or remove data", "Split": "One page per file", "Rotate": "Rotate pages", "Protect": "Add a password", "Extract": "Extract images"]
         return (hints[key] ?? "").lowercased()
     }
 }

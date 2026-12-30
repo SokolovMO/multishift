@@ -5,6 +5,7 @@ public enum EngineClientError: Error, LocalizedError {
     case invalidResponse(String)
     case mismatchedRequest
     case failedExit(Int32, String)
+    case cancelled
 
     public var errorDescription: String? {
         switch self {
@@ -15,6 +16,46 @@ public enum EngineClientError: Error, LocalizedError {
         case .mismatchedRequest: return "The processing engine response did not match the request."
         case .failedExit(let status, let detail):
             return detail.isEmpty ? "The processing engine stopped unexpectedly (\(status))." : "The processing engine stopped unexpectedly (\(status)): \(detail)"
+        case .cancelled: return "Operation cancelled."
+        }
+    }
+}
+
+/// Thread-safe cancellation handle for an in-flight engine worker process.
+public final class EngineTaskHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private weak var process: Process?
+
+    public init() {}
+
+    public var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func attach(_ process: Process) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled { return false }
+        self.process = process
+        return true
+    }
+
+    func detach() {
+        lock.lock()
+        self.process = nil
+        lock.unlock()
+    }
+
+    public func cancel() {
+        lock.lock()
+        cancelled = true
+        let running = process
+        lock.unlock()
+        if let running, running.isRunning {
+            running.terminate()
         }
     }
 }
@@ -26,7 +67,9 @@ public struct EngineClient {
 
     public init() {}
 
-    public func execute(executable: URL, arguments: [String] = [], request: [String: Any]) throws -> [String: Any] {
+    public func execute(executable: URL, arguments: [String] = [], request: [String: Any],
+                        handle: EngineTaskHandle? = nil) throws -> [String: Any] {
+        if handle?.isCancelled == true { throw EngineClientError.cancelled }
         var payload = request
         let requestID = (payload["request_id"] as? String) ?? UUID().uuidString
         payload["request_id"] = requestID
@@ -38,6 +81,11 @@ public struct EngineClient {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
+
+        if let handle, !handle.attach(process) {
+            throw EngineClientError.cancelled
+        }
+        defer { handle?.detach() }
 
         let readers = DispatchGroup()
         let stdout = DataBuffer()
@@ -58,7 +106,11 @@ public struct EngineClient {
         } catch {
             output.fileHandleForReading.closeFile()
             errors.fileHandleForReading.closeFile()
+            if handle?.isCancelled == true { throw EngineClientError.cancelled }
             throw EngineClientError.launch(Self.safeDetail(error.localizedDescription))
+        }
+        if handle?.isCancelled == true, process.isRunning {
+            process.terminate()
         }
         do {
             try input.fileHandleForWriting.write(contentsOf: data)
@@ -68,6 +120,10 @@ public struct EngineClient {
         }
         process.waitUntilExit()
         readers.wait()
+
+        if handle?.isCancelled == true {
+            throw EngineClientError.cancelled
+        }
 
         let stdoutData = stdout.get(), stderrData = stderr.get()
         guard let response = try? JSONSerialization.jsonObject(with: stdoutData) as? [String: Any],

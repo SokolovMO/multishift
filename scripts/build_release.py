@@ -63,14 +63,14 @@ def feed(version, build, base, archive, signature, size, source, deltas=()):
     ET.SubElement(item, 'link').text = base
     for language, heading, detail, label in [
         ('ru', 'Обновление MultiShift',
-         'Добавлены выключатель системных уведомлений и закрытие карточки готовой операции. '
-         'Тестовое уведомление учитывает язык приложения. Обновлено оформление установочного DMG. '
-         'Доступна установка через Homebrew. Настройки и история сохраняются. Установка начнётся после подтверждения и завершения активных операций.',
+         'Переключайте тему прямо в заголовке настроек. Между разделами появились короткие переходы. '
+         'Поиск по истории находит файлы, действия и статусы. Нажмите ⌘F в настройках или в окне выбора действия. '
+         'В узком окне редактора удобнее работать с копией. Длинные имена и сообщения об ошибках видны в подробностях операции.',
          'Исходный код выпуска'),
         ('en', 'MultiShift update',
-         'Control system notifications and dismiss finished operation cards. '
-         'The notification test follows the app language. The drag-to-Applications installer has a new design. '
-         'Homebrew installation is available. Settings and history are preserved. Installation requires confirmation and waits for active operations to finish.',
+         'Switch themes from the settings header and move between sections with subtle transitions. '
+         'Search history by file name, action or status. Press ⌘F in Settings or the action chooser to search. '
+         'The editor adapts to narrow windows. Operation details show full file names and error messages.',
          'Release source code')]:
         ET.SubElement(item, 'description', {
             '{http://www.w3.org/XML/1998/namespace}lang': language

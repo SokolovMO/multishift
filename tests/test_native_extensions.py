@@ -92,3 +92,37 @@ def test_pdf_to_word_keeps_stdout_as_single_json(tmp_path):
     result=subprocess.run([sys.executable, 'engine_main.py'],input=json.dumps({'request_id':'wire-test','action':'convert:DOCX','files':[str(src)]}),text=True,capture_output=True)
     response=json.loads(result.stdout)
     assert response['request_id']=='wire-test' and response['ok']
+
+
+def test_pdf_compress_and_rotate_render_preview_and_parameters(tmp_path, monkeypatch):
+    monkeypatch.setenv('MULTISHIFT_CACHE_DIR', str(tmp_path / 'cache'))
+    src = tmp_path / 'doc.pdf'
+    with convert.fitz.open() as pdf:
+        page = pdf.new_page(width=200, height=300)
+        page.insert_text((30, 60), 'Rotate and compress')
+        pdf.save(src)
+    compressed = handle({'operation': 'render', 'path': str(src), 'action': 'tool:Compress',
+                         'parameters': {'pdf_dpi': 150, 'quality': 70}})
+    assert compressed['ok'] and Path(compressed['preview']['path']).is_file()
+    assert compressed['metrics']['before_bytes'] > 0 and compressed['metrics']['after_bytes'] > 0
+    rotated = handle({'action': 'tool:Rotate', 'files': [str(src)], 'parameters': {'degrees': 180}})
+    assert rotated['ok']
+    with convert.fitz.open(rotated['outputs'][0]) as out:
+        assert out[0].rotation == 180
+
+
+def test_redact_modes_and_background_aspect_and_russian_errors(tmp_path):
+    src = tmp_path / 'photo.png'
+    Image.fromarray(np.random.default_rng(3).integers(0, 256, (100, 160, 3), dtype=np.uint8)).save(src)
+    for mode in ('black', 'blur', 'pixelate'):
+        res = handle({'action': 'tool:Redact', 'files': [str(src)], 'parameters': {'rects': [[10, 10, 60, 50]], 'mode': mode}})
+        assert res['ok'] and Path(res['outputs'][0]).is_file()
+    bg = handle({'action': 'tool:Add BG', 'files': [str(src)],
+                 'parameters': {'colors': ['#ffffff', '#e5e5e7'], 'padding': 0.1, 'radius': 16, 'shadow': 0.5, 'angle': 90, 'aspect': '1:1'}})
+    assert bg['ok']
+    w, h = Image.open(bg['outputs'][0]).size
+    assert abs(w - h) <= 1
+    broken = tmp_path / 'broken.pdf'
+    broken.write_bytes(b'not a pdf')
+    err = handle({'action': 'convert:TXT', 'files': [str(broken)], 'language': 'ru'})
+    assert not err['ok'] and 'PDF' in err['failures'][0]['message'] and 'Не удалось' in err['failures'][0]['message']

@@ -23,7 +23,46 @@ from .util import CONFIG, UserError, category
 PROTOCOL_VERSION = 1
 
 
-def _failure(index: int, path: Path, error: Exception, stage: str = "convert") -> dict[str, Any]:
+_RU_MESSAGES = {
+    "The file could not be processed.": "Не удалось обработать файл.",
+    "The result could not be saved. Choose another output folder.": "Не удалось сохранить результат. Выберите другую папку.",
+    "This file is too large for the available memory.": "Файл слишком большой для доступной памяти.",
+    "The disk is full. Free some space and try again.": "На диске недостаточно места. Освободите место и попробуйте снова.",
+    "This image is damaged or incomplete.": "Изображение повреждено или неполное.",
+    "The source file could not be found.": "Исходный файл не найден.",
+    "The PDF could not be parsed. It may be damaged or use an unsupported format.": "Не удалось прочитать PDF. Возможно, файл повреждён или формат не поддерживается.",
+    "This PDF is password-protected. Remove the password first.": "Этот PDF защищён паролем. Сначала снимите пароль.",
+    "No images found in this PDF.": "В этом PDF не найдено изображений.",
+    "This conversion needs LibreOffice. Install it from libreoffice.org.": "Для этой конвертации нужен LibreOffice (libreoffice.org).",
+    "This format needs LibreOffice. Install it from libreoffice.org.": "Для этого формата нужен LibreOffice (libreoffice.org).",
+    "LibreOffice took too long.": "LibreOffice не успел завершить обработку.",
+    "LibreOffice couldn't convert this file.": "LibreOffice не смог конвертировать этот файл.",
+    "FFmpeg isn't installed. Install it (or `pip install imageio-ffmpeg`) to convert audio and video.": "Для обработки аудио и видео требуется FFmpeg.",
+    "Could not load a video frame.": "Не удалось загрузить кадр видео.",
+    "No source files were provided.": "Не выбраны исходные файлы.",
+    "Choose at least two PDF files.": "Выберите минимум два PDF-файла.",
+    "Choose at least two media files.": "Выберите минимум два медиафайла.",
+    "The processing engine stopped unexpectedly.": "Модуль обработки неожиданно завершился.",
+    "The file could not be read.": "Не удалось прочитать файл.",
+    "This target size is too small. Choose a larger limit.": "Заданный размер слишком мал. Укажите больший лимит.",
+    "Choose a target of at least 1 KB.": "Укажите целевой размер не меньше 1 КБ.",
+}
+
+
+def _localize(message: str, language: str) -> str:
+    if language == "ru":
+        return _RU_MESSAGES.get(message, message)
+    if language == "en":
+        reverse = {v: k for k, v in _RU_MESSAGES.items()}
+        if message == "Некоторые файлы не подходят для выбранного действия.":
+            return "Some files do not match the selected action."
+        if message == "Введите пароль длиной не менее 4 символов.":
+            return "Enter a password of at least 4 characters."
+        return reverse.get(message, message)
+    return message
+
+
+def _failure(index: int, path: Path, error: Exception, stage: str = "convert", language: str = "") -> dict[str, Any]:
     message = "The file could not be processed."
     code = "conversion_failed"
     if stage == "validate":
@@ -54,7 +93,7 @@ def _failure(index: int, path: Path, error: Exception, stage: str = "convert") -
         if isinstance(error, UserError):
             message = str(error)
     return {"input_index": index, "file": path.name, "stage": stage,
-            "code": code, "message": message}
+            "code": code, "message": _localize(message, language)}
 
 
 def _preview(path: Path, limit: int = 1800) -> dict[str, Any]:
@@ -315,19 +354,20 @@ def handle(request: dict[str, Any]) -> dict[str, Any]:
     action = str(request.get("action", ""))
     raw_paths = request.get("files", [])
     paths = [Path(str(p)).expanduser() for p in raw_paths] if isinstance(raw_paths, list) else []
+    language = str(request.get("language", "")).lower()
     if not paths:
         return {**base, "ok": False, "outputs": [], "action": str(request.get("action", "")),
                 "failures": [{"input_index": 0, "file": "", "stage": "read",
-                              "code": "input_missing", "message": "No source files were provided."}]}
+                              "code": "input_missing", "message": _localize("No source files were provided.", language)}]}
     parameters = request.get("parameters", {})
     parameters = parameters if isinstance(parameters, dict) else {}
     outputs = []
-    failures = [_failure(index, path, FileNotFoundError(path.name), "read")
+    failures = [_failure(index, path, FileNotFoundError(path.name), "read", language)
                 for index, path in enumerate(paths) if not (path.is_file() or path.is_dir())]
     selected = [(index, path) for index, path in enumerate(paths) if path.is_file() or path.is_dir()]
     expected = category(selected[0][1]) if selected else ""
     compatible = [(index, path) for index, path in selected if category(path) == expected]
-    failures.extend(_failure(index, path, UserError("Некоторые файлы не подходят для выбранного действия."), "validate")
+    failures.extend(_failure(index, path, UserError("Некоторые файлы не подходят для выбранного действия."), "validate", language)
                     for index, path in selected if category(path) != expected)
     if action == "convert:PDF" and expected == "image" and len(selected) > 1:
         if not failures and len(compatible) == len(paths):
@@ -335,9 +375,12 @@ def handle(request: dict[str, Any]) -> dict[str, Any]:
     elif action == "tool:Merge":
         if len(compatible) >= 2 and expected in ("audio", "video") and not failures:
             outputs = [media.merge([path for _, path in compatible], expected)]
+        elif len(compatible) < 2 and expected in ("audio", "video"):
+            failures.append({"input_index": None, "file": "", "stage": "validate",
+                             "code": "invalid_selection", "message": _localize("Choose at least two media files.", language)})
         elif len(compatible) < 2 or expected != "pdf":
             failures.append({"input_index": None, "file": "", "stage": "validate",
-                             "code": "invalid_selection", "message": "Choose at least two PDF files."})
+                             "code": "invalid_selection", "message": _localize("Choose at least two PDF files.", language)})
         elif not failures and len(compatible) == len(paths):
             outputs = [imaging.merge_pdfs([path for _, path in compatible])]
     else:
@@ -345,7 +388,7 @@ def handle(request: dict[str, Any]) -> dict[str, Any]:
             try:
                 outputs.extend(_run_one(path, action, parameters) or [])
             except Exception as error:  # retain successful files in a mixed batch
-                failures.append(_failure(index, path, error))
+                failures.append(_failure(index, path, error, language=language))
     return {**base, "ok": bool(outputs) and not failures, "outputs": [str(p) for p in outputs],
             "failures": failures, "action": action, "metrics": extensions.metrics(paths, outputs)}
 
@@ -402,15 +445,16 @@ def main() -> int:
             traceback.print_exc()
         request_id = request.get("request_id") if isinstance(request, dict) else None
         operation = request.get("operation") if isinstance(request, dict) else None
-        if operation in ("preview", "inspect"):
+        language = str(request.get("language", "")).lower() if isinstance(request, dict) else ""
+        if operation in ("preview", "inspect", "render", "media_render"):
             raw_path = request.get("path", "")
-            failure = _failure(0, Path(str(raw_path)), error, "decode")
+            failure = _failure(0, Path(str(raw_path)), error, "decode", language)
             if failure["code"] == "permission_denied":
                 failure["stage"] = "read"
-                failure["message"] = "The file could not be read."
+                failure["message"] = _localize("The file could not be read.", language)
             message = failure["message"]
         else:
-            message = "The processing engine stopped unexpectedly."
+            message = _localize("The processing engine stopped unexpectedly.", language)
             failure = {"input_index": None, "file": "", "stage": "engine",
                        "code": "engine_error", "message": message}
         print(json.dumps({"request_id": request_id, "engine_version": __version__,
