@@ -120,16 +120,16 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        MultiSidebarContainer(appName: "multishift",
+        ShiftSettingsSidebar(
             items: SettingsSection.allCases.map { MultiNavigationItem(id: $0.rawValue, title: model.text($0.rawValue), symbol: $0.symbol) },
-            selected: section.rawValue, collapsed: sidebarCollapsed,
+            selected: section.rawValue, collapsed: sidebarCollapsed, animate: animateSection && !reduceMotion,
             onSelect: { if let next = SettingsSection(rawValue: $0) { navigate(to: next) } }) {
             VStack(alignment: .leading, spacing: MultiInterfaceMetrics.cardSpacing) {
                 PaneHeading(model: model, title: model.text(section.rawValue), subtitle: sectionSubtitle)
                     .padding(.horizontal, MultiInterfaceMetrics.pageInset)
                     .padding(.top, MultiInterfaceMetrics.pageInset)
                 if let latest = model.recent.first,
-                   latest.status == .running || (model.showResultBanner && model.dismissedResultID != latest.id.uuidString) {
+                   latest.status == .running || (section != .history && model.showResultBanner && model.dismissedResultID != latest.id.uuidString) {
                     OperationFeedbackStrip(model: model, operation: latest, dismiss: {
                         model.dismissedResultID = latest.id.uuidString
                     })

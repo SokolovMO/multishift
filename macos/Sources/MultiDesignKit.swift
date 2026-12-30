@@ -315,21 +315,20 @@ struct MultiNavigationItem: Equatable {
     }
     override func draw(_ dirtyRect: NSRect) {
         let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: MultiInterfaceMetrics.Radius.sm, yRadius: MultiInterfaceMetrics.Radius.sm)
-        if selected {
-            MultiDesign.selected.withAlphaComponent(isHighlighted ? 0.98 : 0.88).setFill(); shape.fill()
-        } else if hovering || isHighlighted {
+        if isHighlighted || (hovering && !selected) {
             MultiDesign.ink.withAlphaComponent(isHighlighted ? 0.11 : 0.055).setFill(); shape.fill()
         }
+        let increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         if window?.firstResponder === self {
             let focusShape = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2),
                                           xRadius: MultiInterfaceMetrics.Radius.sm - 1,
                                           yRadius: MultiInterfaceMetrics.Radius.sm - 1)
-            MultiDesign.ink.withAlphaComponent(0.72).setStroke()
+            MultiDesign.ink.withAlphaComponent(increasedContrast ? 1 : 0.72).setStroke()
             focusShape.lineWidth = 1.25
             focusShape.setLineDash([3, 2], count: 2, phase: 0)
             focusShape.stroke()
         }
-        let ink = selected ? MultiDesign.ink : MultiDesign.secondary
+        let ink = selected || increasedContrast ? MultiDesign.ink : MultiDesign.secondary
         if let symbol = image?.withSymbolConfiguration(.init(pointSize: 16, weight: .regular))?
             .withSymbolConfiguration(.init(paletteColors: [ink])) {
             let rect = MultiDesign.symbolRect(size: symbol.size, center: NSPoint(x: 18, y: bounds.midY))
@@ -349,6 +348,8 @@ struct MultiNavigationItem: Equatable {
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
         MultiDesign.rail.setFill(); bounds.fill()
+        (NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? MultiDesign.secondary : MultiDesign.line).setFill()
+        NSRect(x: bounds.maxX - 1, y: 0, width: 1, height: bounds.height).fill()
         let mark = NSRect(x: 16, y: 20, width: 28, height: 28)
         MultiBrandIcon.flatMark(appName: appName, size: 28).draw(in: mark, from: .zero,
             operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
@@ -358,7 +359,28 @@ struct MultiNavigationItem: Equatable {
         }
     }
 }
-@MainActor private final class MultiRailDocument: NSView { override var isFlipped: Bool { true } }
+/// One background follows the selection. The radio buttons stay in place and
+/// expose the new selection to accessibility from the first frame.
+@MainActor private final class MultiRailDocument: NSView {
+    override var isFlipped: Bool { true }
+    var selectionY: CGFloat? { didSet { if oldValue != selectionY { needsDisplay = true } } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let y = selectionY, bounds.width > 2 else { return }
+        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let inset: CGFloat = contrast ? 1 : 0.5
+        let frame = NSRect(x: 0, y: y, width: bounds.width, height: MultiDesign.rowHeight)
+        let radius = MultiInterfaceMetrics.Radius.sm
+        let path = NSBezierPath(roundedRect: frame.insetBy(dx: inset, dy: inset), xRadius: radius, yRadius: radius)
+        MultiDesign.selected.setFill()
+        path.fill()
+        if contrast {
+            MultiDesign.ink.setStroke()
+            path.lineWidth = 1.5
+            path.stroke()
+        }
+    }
+}
 
 /// A single continuously sampled phase owns the rail, rows, icons, selection and detail.
 /// There is no fixed-width expanded subtree under a collapsed rail and no clipping fix.
@@ -377,11 +399,20 @@ struct MultiNavigationItem: Equatable {
     private(set) var isResizingWindow = false
     private var resizesWindow = false
     private var expandedContentWidth: CGFloat?
+    private struct MotionStart {
+        let position: CGFloat
+        let velocity: CGFloat
+        let time = ProcessInfo.processInfo.systemUptime
+    }
+    private var widthMotion: MotionStart?
+    private var selectionMotion: MotionStart?
+    private var selectionVelocity: CGFloat = 0
+    private var selectionGoal: CGFloat?
     private var progressVelocity: CGFloat = 0
     private var timer: Timer?
     private var goal: CGFloat = 1
     var reduceMotionOverride = false {
-        didSet { if reduceMotionOverride { updateTarget(animated: false) } }
+        didSet { if reduceMotionOverride { settleSelection(); updateTarget(animated: false) } }
     }
     var onSelect: ((String) -> Void)?
     var onGeometry: (() -> Void)?
@@ -397,10 +428,11 @@ struct MultiNavigationItem: Equatable {
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 560))
         autoresizingMask = [.width, .height]
         scroll.drawsBackground = false; scroll.borderType = .noBorder
-        // An inset legacy scrollbar consumes 15 pt of the compact 36 pt row,
-        // clipping the icon. Overlay scrolling preserves the navigation slot.
+        // macOS may choose an inset scrollbar even when overlay is requested.
+        // Follow the clip view when it retakes space after the list changes.
         scroll.scrollerStyle = .overlay
         scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
+        document.autoresizingMask = [.width]
         scroll.documentView = document
         rail.addSubview(scroll)
         addSubview(rail); addSubview(detail)
@@ -409,17 +441,25 @@ struct MultiNavigationItem: Equatable {
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     }
     @objc private func accessibilityMotionChanged() {
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { updateTarget(animated: false) }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            settleSelection()
+            updateTarget(animated: false)
+        }
+        rail.needsDisplay = true
+        document.needsDisplay = true
+        buttons.forEach { $0.needsDisplay = true }
     }
     required init?(coder: NSCoder) { fatalError("not supported") }
-    func configure(appName: String, items: [MultiNavigationItem], selected: String) {
+    func configure(appName: String, items: [MultiNavigationItem], selected: String, animated: Bool = false) {
         rail.appName = appName
-        if self.items != items {
+        let rebuilt = self.items != items
+        if rebuilt {
             self.items = items
             buttons.forEach { $0.removeFromSuperview() }
             buttons = items.enumerated().map { index, item in
                 let button = MultiNavigationButton(title: item.title, target: self, action: #selector(choose(_:)))
                 button.tag = index; button.setButtonType(.radio); button.isBordered = false
+                button.autoresizingMask = [.width]
                 button.image = NSImage(systemSymbolName: item.symbol, accessibilityDescription: nil)
                 button.focusRingType = .none; button.toolTip = item.title
                 button.setAccessibilityLabel(item.title)
@@ -428,20 +468,59 @@ struct MultiNavigationItem: Equatable {
                 return button
             }
         }
-        selectedID = selected
-        for (index, button) in buttons.enumerated() { button.selected = items[index].id == selected }
         arrange()
+        select(selected, animated: animated && !rebuilt)
     }
     @objc private func choose(_ sender: NSButton) {
         guard items.indices.contains(sender.tag) else { return }
-        selectedID = items[sender.tag].id
-        for (index, button) in buttons.enumerated() { button.selected = items[index].id == selectedID }
+        select(items[sender.tag].id, animated: true)
         onSelect?(selectedID)
+    }
+    private func select(_ id: String, animated: Bool, reveal: Bool = false) {
+        selectedID = id
+        let row = items.firstIndex { $0.id == id }
+        for (index, button) in buttons.enumerated() { button.selected = index == row }
+        let target = row.map { buttons[$0].frame.minY }
+        let changed = selectionGoal != target
+        selectionGoal = target
+        if let row, changed || reveal { buttons[row].scrollToVisible(buttons[row].bounds) }
+        guard animated, canAnimate, !MultiMotion.keyboard, NSApp.currentEvent?.type != .keyUp,
+              target != nil, let y = document.selectionY else {
+            settleSelection()
+            syncTimer()
+            return
+        }
+        // A click may synchronously reconfigure its own tab. Keep the original
+        // trajectory when the controller confirms the same destination.
+        guard changed else { return }
+        selectionMotion = MotionStart(position: y, velocity: selectionVelocity)
+        syncTimer()
+    }
+    private func settleSelection() {
+        selectionMotion = nil
+        selectionVelocity = 0
+        document.selectionY = selectionGoal
+    }
+    private func advanceSelection(at time: TimeInterval) {
+        guard let start = selectionMotion, let target = selectionGoal else { return }
+        let t = CGFloat(time - start.time)
+        guard t < 0.24 else { settleSelection(); return }
+        // Critically damped response with the velocity of the visible frame.
+        let omega: CGFloat = 34
+        let delta = start.position - target
+        let factor = start.velocity + omega * delta
+        let decay = exp(-omega * t)
+        let raw = target + (delta + factor * t) * decay
+        let y = min(buttons.last?.frame.minY ?? 0, max(0, raw))
+        document.selectionY = y
+        selectionVelocity = y == raw ? (start.velocity - omega * factor * t) * decay : 0
     }
     private func moveSelection(_ delta: Int) {
         guard let index = items.firstIndex(where: { $0.id == selectedID }), !buttons.isEmpty else { return }
         let next = min(buttons.count - 1, max(0, index + delta))
-        window?.makeFirstResponder(buttons[next]); choose(buttons[next])
+        window?.makeFirstResponder(buttons[next])
+        select(items[next].id, animated: false, reveal: true)
+        onSelect?(selectedID)
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -457,7 +536,7 @@ struct MultiNavigationItem: Equatable {
         let changed = requestedCollapsed != collapsed
         if changed {
             if let window {
-                if timer == nil || expandedContentWidth == nil {
+                if widthMotion == nil || expandedContentWidth == nil {
                     expandedContentWidth = window.contentRect(forFrameRect: window.frame).width
                         + MultiInterfaceMetrics.sidebarDelta * (1 - windowProgress)
                 }
@@ -490,47 +569,75 @@ struct MultiNavigationItem: Equatable {
         }
         arrange()
     }
+    private var canAnimate: Bool {
+        !reduceMotionOverride && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && window?.isVisible == true
+    }
     private func updateTarget(animated: Bool) {
+        defer { syncTimer() }
         let target: CGFloat = requestedCollapsed || automaticCollapsed ? 0 : 1
         // Reduced motion and immediate requests must interrupt an already-running spring.
-        if !animated || reduceMotionOverride || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || window?.isVisible != true {
-            let needsUpdate = timer != nil || goal != target || progress != target
-            timer?.invalidate(); timer = nil; goal = target; progressVelocity = 0
+        if !animated || !canAnimate || MultiMotion.keyboard {
+            let needsUpdate = widthMotion != nil || goal != target || progress != target
+            widthMotion = nil; goal = target; progressVelocity = 0
             if needsUpdate { applyProgress(target) }
             resizesWindow = false
             return
         }
-        guard target != goal || abs(progress - target) > 0.0001 && timer == nil else {
-            if timer == nil { resizesWindow = false }
+        guard target != goal || abs(progress - target) > 0.0001 && widthMotion == nil else {
+            if widthMotion == nil { resizesWindow = false }
             return
         }
-        if target == goal, timer != nil { return }
-        timer?.invalidate(); timer = nil; goal = target
-        guard animated, !reduceMotionOverride, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, window?.isVisible == true else {
-            progressVelocity = 0; applyProgress(target); resizesWindow = false; return
+        goal = target
+        widthMotion = MotionStart(position: progress, velocity: progressVelocity)
+    }
+    private func advanceWidth(at time: TimeInterval) {
+        guard let motion = widthMotion else { return }
+        let duration = MultiDesign.sidebarDuration
+        let t = (time - motion.time) / duration
+        guard t < 1 else {
+            widthMotion = nil
+            progressVelocity = 0
+            applyProgress(goal)
+            resizesWindow = false
+            return
         }
         // Keep spring arithmetic in Double; mixing CGFloat and Double here
         // exhausts the type solver in older supported Swift toolchains.
-        let start: Double = Double(progress)
-        let velocity: Double = Double(progressVelocity)
-        let destination: Double = Double(target)
-        let duration: Double = MultiDesign.sidebarDuration
-        let startTime: Double = ProcessInfo.processInfo.systemUptime
+        let start = Double(motion.position)
+        let velocity = Double(motion.velocity)
+        let destination = Double(goal)
+        let decay = exp(-9.0 * t)
+        let normalization = 1.0 - 10.0 * exp(-9.0)
+        let spring = (1.0 - (1.0 + 9.0 * t) * decay) / normalization
+        let continuation = velocity * duration * t * pow(1.0 - t, 2.0)
+        let raw = start + (destination - start) * spring + continuation
+        let value = min(1.0, max(0.0, raw))
+        let baseVelocity = (destination - start) * 81.0 * t * decay / normalization / duration
+        let carriedVelocity = velocity * (1.0 - 4.0 * t + 3.0 * t * t)
+        progressVelocity = CGFloat(value == raw ? baseVelocity + carriedVelocity : 0.0)
+        applyProgress(CGFloat(value))
+    }
+    // Both axes share one finite clock, including when a click changes the
+    // selected row while the user is collapsing the sidebar.
+    private func syncTimer() {
+        guard widthMotion != nil || selectionMotion != nil else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
         let animation = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             MainActor.assumeIsolated {
-                let t: Double = min(1.0, (ProcessInfo.processInfo.systemUptime - startTime) / duration)
-                let decay: Double = exp(-9.0 * t)
-                let normalization: Double = 1.0 - 10.0 * exp(-9.0)
-                let spring: Double = (1.0 - (1.0 + 9.0 * t) * decay) / normalization
-                let continuation: Double = velocity * duration * t * pow(1.0 - t, 2.0)
-                let raw: Double = start + (destination - start) * spring + continuation
-                let value: Double = min(1.0, max(0.0, raw))
-                let baseVelocity: Double = (destination - start) * 81.0 * t * decay / normalization / duration
-                let carriedVelocity: Double = velocity * (1.0 - 4.0 * t + 3.0 * t * t)
-                self.progressVelocity = CGFloat(value == raw ? baseVelocity + carriedVelocity : 0.0)
-                self.applyProgress(CGFloat(value))
-                if t >= 1.0 { self.timer?.invalidate(); self.timer = nil; self.progressVelocity = 0; self.applyProgress(target); self.resizesWindow = false }
+                guard self.canAnimate else {
+                    self.settleSelection()
+                    self.updateTarget(animated: false)
+                    return
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                self.advanceSelection(at: now)
+                self.advanceWidth(at: now)
+                self.syncTimer()
             }
         }
         timer = animation; RunLoop.main.add(animation, forMode: .common)
@@ -542,7 +649,7 @@ struct MultiNavigationItem: Equatable {
     }
     override func resizeSubviews(withOldSize oldSize: NSSize) {
         // Hysteresis is based on the space remaining for content, not the display.
-        if !isResizingWindow && timer == nil {
+        if !isResizingWindow && widthMotion == nil {
             expandedContentWidth = bounds.width + MultiInterfaceMetrics.sidebarDelta * (1 - windowProgress)
         }
         let previous = automaticCollapsed
@@ -557,10 +664,19 @@ struct MultiNavigationItem: Equatable {
         let width = min(railWidth, bounds.width)
         rail.frame = NSRect(x: 0, y: 0, width: width, height: bounds.height)
         rail.phase = progress; rail.needsDisplay = true
-        scroll.frame = NSRect(x: 12, y: 64, width: max(0, width - 24), height: max(0, bounds.height - 76))
-        document.frame = NSRect(x: 0, y: 0, width: scroll.contentSize.width, height: CGFloat(items.count) * 36)
+        let stride = MultiDesign.rowHeight + MultiInterfaceMetrics.Space.xs
+        let listHeight = CGFloat(items.count) * stride
+        let viewportHeight = max(0, bounds.height - 76)
+        let inset = MultiInterfaceMetrics.navigationInset
+        // Borrow space from the gutters only if a legacy scroller would
+        // encroach on the compact icon slot.
+        let reserved = scroll.scrollerStyle == .legacy && listHeight > viewportHeight
+            ? NSScroller.scrollerWidth(for: scroll.verticalScroller?.controlSize ?? .regular, scrollerStyle: .legacy) : 0
+        let viewportWidth = min(width, max(width, MultiDesign.collapsed + reserved) - 2 * inset)
+        scroll.frame = NSRect(x: floor((width - viewportWidth) / 2), y: 64, width: viewportWidth, height: viewportHeight)
+        document.frame = NSRect(x: 0, y: 0, width: scroll.contentSize.width, height: listHeight)
         for (index, button) in buttons.enumerated() {
-            button.frame = NSRect(x: 0, y: CGFloat(index) * 36, width: document.bounds.width, height: MultiDesign.rowHeight)
+            button.frame = NSRect(x: 0, y: CGFloat(index) * stride, width: document.bounds.width, height: MultiDesign.rowHeight)
             button.phase = progress
         }
         let detailFrame = NSRect(x: width + 1, y: 0, width: max(0, bounds.width - width - 1), height: bounds.height)
@@ -584,19 +700,22 @@ struct MultiNavigationItem: Equatable {
             && abs(detail.frame.maxX - bounds.width) < 0.5
     }
     var isAnimating: Bool { timer != nil }
+    var reviewSelectionY: CGFloat? { document.selectionY }
     var reviewSectionCount: Int { items.count }
     func reviewSelect(_ index: Int) {
         guard buttons.indices.contains(index) else { return }
         buttons[index].performClick(nil)
     }
-    func reviewArrow() -> Bool {
+    func reviewArrow(from row: Int = 0) -> Bool {
         guard buttons.count > 1 else { return true }
-        reviewSelect(0)
-        window?.makeFirstResponder(buttons[0])
+        guard buttons.indices.contains(row), row < buttons.count - 1 else { return false }
+        reviewSelect(row)
+        window?.makeFirstResponder(buttons[row])
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function], timestamp: 0,
             windowNumber: window?.windowNumber ?? 0, context: nil, characters: "\u{F701}", charactersIgnoringModifiers: "\u{F701}", isARepeat: false, keyCode: 125) else { return false }
-        buttons[0].keyDown(with: event)
-        return selectedID == items[1].id
+        buttons[row].keyDown(with: event)
+        let next = buttons[row + 1]
+        return selectedID == items[row + 1].id && document.visibleRect.contains(next.frame.insetBy(dx: 1, dy: 1))
     }
 }
 
@@ -1131,10 +1250,14 @@ class MultiThemeChoiceButton: NSButton {
     override func resignFirstResponder() -> Bool { let result = super.resignFirstResponder(); needsDisplay = true; return result }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     override func draw(_ dirtyRect: NSRect) {
-        let outer = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: MultiInterfaceMetrics.Radius.sm, yRadius: MultiInterfaceMetrics.Radius.sm)
-        if selected || isHighlighted {
-            MultiDesign.selected.setFill(); outer.fill()
-        }
+        let radius = MultiInterfaceMetrics.Radius.lg
+        let outer = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: radius, yRadius: radius)
+        (isHighlighted ? MultiDesign.selected : MultiDesign.inset).setFill()
+        outer.fill()
+        let strong = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        (selected ? MultiDesign.ink : (strong ? MultiDesign.secondary : MultiDesign.line)).setStroke()
+        outer.lineWidth = selected ? 1.5 : 1
+        outer.stroke()
         let preview = NSRect(x: 8, y: bounds.height - 63, width: max(1, bounds.width - 16), height: 55)
         let clip = NSBezierPath(roundedRect: preview, xRadius: MultiInterfaceMetrics.Radius.xs, yRadius: MultiInterfaceMetrics.Radius.xs)
         NSGraphicsContext.saveGraphicsState()
@@ -1184,23 +1307,23 @@ class MultiThemeChoiceButton: NSButton {
         }
         NSGraphicsContext.restoreGraphicsState()
         MultiDesign.line.setStroke(); clip.lineWidth = 0.6; clip.stroke()
-        let font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        let width = (title as NSString).size(withAttributes: [.font: font]).width
-        let groupWidth = width + (selected ? 14 : 0)
-        let x = bounds.midX - groupWidth / 2
-        (title as NSString).draw(at: NSPoint(x: x, y: 9), withAttributes: [.font: font, .foregroundColor: MultiDesign.ink])
-        if selected {
-            let mark = NSRect(x: x + width + 4, y: 10, width: 10, height: 10)
-            MultiDesign.ink.setFill(); NSBezierPath(ovalIn: mark).fill()
-            MultiDesign.canvas.setStroke()
-            let check = NSBezierPath()
-            check.move(to: NSPoint(x: mark.minX + 2.6, y: mark.minY + 5))
-            check.line(to: NSPoint(x: mark.minX + 4.3, y: mark.minY + 3.2))
-            check.line(to: NSPoint(x: mark.minX + 7.5, y: mark.minY + 6.8))
-            check.lineWidth = 1.1; check.lineCapStyle = .round; check.lineJoinStyle = .round; check.stroke()
-        }
+        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let textWidth = ceil((title as NSString).size(withAttributes: [.font: font]).width)
+        let width = min(textWidth, max(0, bounds.width - 34))
+        let x = bounds.midX - (width + 18) / 2
+        let mark = NSRect(x: x, y: 10, width: 12, height: 12)
+        let image = NSImage(systemSymbolName: selected ? "checkmark.circle.fill" : "circle",
+                            accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(paletteColors: [MultiDesign.ink]))
+        image?.draw(in: mark)
+        (title as NSString).draw(at: NSPoint(x: x + 18, y: 8),
+                                  withAttributes: [.font: font, .foregroundColor: MultiDesign.ink])
         if window?.firstResponder === self {
-            MultiDesign.ink.setStroke(); outer.lineWidth = 1.5; outer.stroke()
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 4), xRadius: radius - 3, yRadius: radius - 3)
+            MultiDesign.ink.setStroke()
+            ring.setLineDash([3, 2], count: 2, phase: 0)
+            ring.lineWidth = 1.25
+            ring.stroke()
         }
     }
 }

@@ -158,6 +158,39 @@ struct AppMark: View {
     }
 }
 
+/// The shared representable configures selection without animation on every update.
+/// Keep the kit identical across apps and pass through the input policy here so
+/// SwiftUI feedback from a click doesn't immediately stop the rail's spring.
+@MainActor
+struct ShiftSettingsSidebar<Detail: View>: NSViewRepresentable {
+    let items: [MultiNavigationItem]
+    let selected: String
+    let collapsed: Bool
+    let animate: Bool
+    let onSelect: (String) -> Void
+    @ViewBuilder var detail: () -> Detail
+
+    func makeNSView(context: Context) -> MultiSidebarHost {
+        let view = NSHostingView(rootView: detail())
+        view.sizingOptions = []
+        let host = MultiSidebarHost(detail: view)
+        host.onSelect = onSelect
+        host.configure(appName: "multishift", items: items, selected: selected)
+        host.setCollapsed(collapsed, animated: false)
+        return host
+    }
+
+    func updateNSView(_ host: MultiSidebarHost, context: Context) {
+        (host.detail as? NSHostingView<Detail>)?.rootView = detail()
+        host.onSelect = onSelect
+        host.configure(appName: "multishift", items: items, selected: selected, animated: animate)
+        let environment = ProcessInfo.processInfo.environment
+        if !host.collectSamples && (environment["MULTI_ECOSYSTEM_REVIEW"] == nil || environment["MULTI_ECOSYSTEM_INTERACTIVE"] == "1") {
+            host.setCollapsed(collapsed)
+        }
+    }
+}
+
 struct PaneHeading: View {
     @ObservedObject var model: AppModel
     let title: String
