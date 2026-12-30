@@ -515,6 +515,12 @@ struct MultiNavigationItem: Equatable {
         document.selectionY = y
         selectionVelocity = y == raw ? (start.velocity - omega * factor * t) * decay : 0
     }
+    func focusSelectedRow() {
+        guard let index = items.firstIndex(where: { $0.id == selectedID }) else { return }
+        let button = buttons[index]
+        button.scrollToVisible(button.bounds)
+        window?.makeFirstResponder(button)
+    }
     private func moveSelection(_ delta: Int) {
         guard let index = items.firstIndex(where: { $0.id == selectedID }), !buttons.isEmpty else { return }
         let next = min(buttons.count - 1, max(0, index + delta))

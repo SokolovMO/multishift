@@ -170,11 +170,19 @@ struct ShiftSettingsSidebar<Detail: View>: NSViewRepresentable {
     let onSelect: (String) -> Void
     @ViewBuilder var detail: () -> Detail
 
+    private func bindSelection(_ host: MultiSidebarHost) {
+        host.onSelect = { [weak host, onSelect] id in
+            // A mouse click followed by arrow keys must move from the visible row.
+            host?.focusSelectedRow()
+            onSelect(id)
+        }
+    }
+
     func makeNSView(context: Context) -> MultiSidebarHost {
         let view = NSHostingView(rootView: detail())
         view.sizingOptions = []
         let host = MultiSidebarHost(detail: view)
-        host.onSelect = onSelect
+        bindSelection(host)
         host.configure(appName: "multishift", items: items, selected: selected)
         host.setCollapsed(collapsed, animated: false)
         return host
@@ -182,7 +190,7 @@ struct ShiftSettingsSidebar<Detail: View>: NSViewRepresentable {
 
     func updateNSView(_ host: MultiSidebarHost, context: Context) {
         (host.detail as? NSHostingView<Detail>)?.rootView = detail()
-        host.onSelect = onSelect
+        bindSelection(host)
         host.configure(appName: "multishift", items: items, selected: selected, animated: animate)
         let environment = ProcessInfo.processInfo.environment
         if !host.collectSamples && (environment["MULTI_ECOSYSTEM_REVIEW"] == nil || environment["MULTI_ECOSYSTEM_INTERACTIVE"] == "1") {

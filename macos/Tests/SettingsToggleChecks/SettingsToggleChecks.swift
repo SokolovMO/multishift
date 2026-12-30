@@ -62,10 +62,11 @@ import SwiftUI
         defer { window.orderOut(nil) }
         let step = MultiDesign.rowHeight + MultiInterfaceMetrics.Space.xs
         host.onSelect = { [weak host] id in
+            host?.focusSelectedRow()
             host?.configure(appName: "multishift", items: rows, selected: id, animated: true)
         }
         host.reviewSelect(5)
-        precondition(host.selectedID == "5")
+        precondition(host.selectedID == "5" && (window.firstResponder as? NSButton)?.tag == 5)
         if !MultiMotion.reduced {
             RunLoop.main.run(until: Date().addingTimeInterval(0.06))
             guard let y = host.reviewSelectionY else { fatalError("missing sidebar highlight") }
